@@ -39,6 +39,9 @@ enum RelayTraceLog {
 final class MirrorController: ObservableObject {
     static let automaticControlAvailable = true
     enum KnownState: String { case unknown = "读取中", playing = "播放中", paused = "已暂停" }
+    private enum PlaybackTrigger: String { case automatic, manualShortcut }
+    private var activeTrigger: PlaybackTrigger?
+    private var deferredPlayback: (target: KnownState, trigger: PlaybackTrigger)?
     @Published var window: ClientWindow? {
         didSet {
             if oldValue?.id != window?.id {
@@ -136,15 +139,12 @@ final class MirrorController: ObservableObject {
     }
     private var lastClickAt: TimeInterval = -.infinity
     private var manualInputDuringRequest = false
-    /// Latest playback intent received while the mirror is minimized/hidden.
-    private var deferredTarget: KnownState?
     /// True while the user appears to be using the mirrored phone for
     /// something other than the video feed: playback clicks are skipped,
     /// attention reminders still fire. Cleared as soon as audio returns.
     @Published private(set) var userTakeover = false
     private var takeoverProbe: Task<Void, Never>?
     private var takeoverWatch: Task<Void, Never>?
-    private static let syntheticEventTag: Int64 = 0x4D4F5955
     /// Douyin treats two quick taps as a like. Also lets the previous tap's
     /// effect reach the signals before a new decision reads them.
     private static let clickSpacing: TimeInterval = 1.0
@@ -179,7 +179,8 @@ final class MirrorController: ObservableObject {
     /// monitor is passive: macOS may also perform the Fn action configured in
     /// Keyboard settings.
     private func handleFunctionKey(_ event: NSEvent) {
-        guard !recordingShortcut else { return }
+        guard !recordingShortcut,
+              event.cgEvent?.getIntegerValueField(.eventSourceUserData) != MirrorPointerEvent.tag else { return }
         let defaults = UserDefaults.standard
         if let key = defaults.object(forKey: "playbackShortcut.key") as? Int {
             guard key >= 0, event.type == .keyDown, !event.isARepeat, Int(event.keyCode) == key else { return }
@@ -204,7 +205,7 @@ final class MirrorController: ObservableObject {
         // Clear a stale takeover first; otherwise silent/muted video can keep
         // takeover active forever and block both this shortcut and later AI events.
         clearTakeover()
-        _ = request(target)
+        _ = requestPlayback(target, trigger: .manualShortcut)
     }
 
     /// Accessibility may be granted after the app launches (for example after
@@ -313,15 +314,15 @@ final class MirrorController: ObservableObject {
 
     func tick() {
         if mirrorIsTucked {
-            if toggle.hasActiveRequest, let pending = desiredState {
-                deferredTarget = pending
+            if toggle.hasActiveRequest, let pending = desiredState, let trigger = activeTrigger {
                 invalidateControl(reason: "镜像已收起，恢复后继续播放控制")
+                deferredPlayback = (pending, trigger)
             }
             return
         }
-        if let pending = deferredTarget {
-            deferredTarget = nil
-            _ = request(pending)
+        if let pending = deferredPlayback {
+            deferredPlayback = nil
+            _ = requestPlayback(pending.target, trigger: pending.trigger)
             return
         }
         checkForStall()
@@ -440,12 +441,12 @@ final class MirrorController: ObservableObject {
         // When the user clicks "下一条", the mouse is over the companion strip,
         // not the mirror — so the events never reach the mirror.
         // Fix: move the mouse to the mirror center, send scroll events, move back.
-        let source = CGEventSource(stateID: .hidSystemState)
+        guard let source = CGEventSource(stateID: .privateState) else { return false }
         let savedMouse = CGEvent(source: nil)?.location ?? NSEvent.mouseLocation
         // Move mouse to the mirror video center.
         if let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved,
                                mouseCursorPosition: center, mouseButton: .left) {
-            move.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
+            MirrorPointerEvent.mark(move)
             move.post(tap: .cghidEventTap)
         }
         try? await Task.sleep(nanoseconds: 30_000_000)
@@ -459,22 +460,26 @@ final class MirrorController: ObservableObject {
             scroll.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
             let phase: Int64 = index == 0 ? 1 : (index == steps - 1 ? 4 : 2)
             scroll.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
-            scroll.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
+            MirrorPointerEvent.mark(scroll)
             scroll.post(tap: .cghidEventTap)
             try? await Task.sleep(nanoseconds: 16_000_000)
         }
         // Move the mouse back to where it was.
         if let moveBack = CGEvent(mouseEventSource: source, mouseType: .mouseMoved,
                                    mouseCursorPosition: savedMouse, mouseButton: .left) {
-            moveBack.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
+            MirrorPointerEvent.mark(moveBack)
             moveBack.post(tap: .cghidEventTap)
         }
         trace("scroll_cursor", details: ["steps": String(steps), "perStep": String(perStep)])
         return true
     }
 
+    func requestAutomaticPlayback(_ desired: KnownState) {
+        _ = requestPlayback(desired, trigger: .automatic)
+    }
+
     @discardableResult
-    func request(_ desired: KnownState) -> Bool {
+    private func requestPlayback(_ desired: KnownState, trigger: PlaybackTrigger) -> Bool {
         guard desired != .unknown else { return false }
         guard controlEnabled else { message = "自动播控尚未开启；当前只显示接力提醒"; return false }
         guard AccessibilityProbe.isTrusted else { return false }
@@ -488,14 +493,16 @@ final class MirrorController: ObservableObject {
         guard let window, let normalized = point else { return false }
         let target = Self.coreState(desired)
         if mirrorIsTucked {
-            deferredTarget = desired
+            if toggle.hasActiveRequest { invalidateControl(reason: "镜像已收起，恢复后继续播放控制") }
+            deferredPlayback = (desired, trigger)
             message = "镜像已收起，恢复后继续播放控制"
-            trace("deferred_\(target.rawValue)")
+            trace("deferred_\(target.rawValue)", details: ["trigger": trigger.rawValue])
             return true
         }
         guard canObserve() else { return false }
         if toggle.hasActiveRequest && toggle.desiredState == target { return false }
         invalidateControl(reason: "切换中")
+        activeTrigger = trigger
         _ = toggle.request(target, now: Date().timeIntervalSince1970)
         syncState()
         trace("request_\(target.rawValue)", details: sensor.summary)
@@ -646,15 +653,9 @@ final class MirrorController: ObservableObject {
             invalidateControl(reason: "播放触点被其他窗口遮挡，本次没有点击")
             return false
         }
-        let source = CGEventSource(stateID: .hidSystemState)
-        guard let down = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: location, mouseButton: .left),
-              let up = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: location, mouseButton: .left) else {
-            invalidateControl(reason: "无法创建点击事件，本次没有点击")
+        guard let (down, up) = MirrorPointerEvent.click(at: location) else {
+            invalidateControl(reason: "无法创建独立鼠标事件，本次没有点击")
             return false
-        }
-        for event in [down, up] {
-            event.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
-            event.setIntegerValueField(.mouseEventClickState, value: 1)
         }
         let now = Date().timeIntervalSince1970
         guard toggle.canPost(command, now: now) else {
@@ -697,6 +698,7 @@ final class MirrorController: ObservableObject {
         }
         isInspecting = false
         interactionTask = nil
+        activeTrigger = nil
     }
 
     private func finish(_ token: UInt64, message: String) {
@@ -740,6 +742,8 @@ final class MirrorController: ObservableObject {
         isInspecting = false
         syncState()
         trace("invalidated", details: ["reason": reason])
+        activeTrigger = nil
+        deferredPlayback = nil
         message = reason
     }
 
@@ -794,7 +798,7 @@ final class MirrorController: ObservableObject {
     /// Only a request in flight has to stop, so it cannot fight the user.
     private func handleExternalInput(_ event: NSEvent, frontPID: pid_t?) {
         guard let window else { return }
-        if event.cgEvent?.getIntegerValueField(.eventSourceUserData) == Self.syntheticEventTag { return }
+        if event.cgEvent?.getIntegerValueField(.eventSourceUserData) == MirrorPointerEvent.tag { return }
         let now = ProcessInfo.processInfo.systemUptime
         if event.type == .keyDown {
             lastKeyDownAt = now
@@ -865,6 +869,7 @@ final class MirrorController: ObservableObject {
         var entry = ["time": String(Date().timeIntervalSince1970), "operation": operation,
             "state": toggle.state.rawValue, "evidence": toggle.evidence.rawValue,
             "desired": toggle.desiredState?.rawValue ?? "none"]
+        if let activeTrigger { entry["trigger"] = activeTrigger.rawValue }
         for (key, value) in details { entry["observation_\(key)"] = value }
         operationTrace.append(entry)
         operationTrace = Array(operationTrace.suffix(40))

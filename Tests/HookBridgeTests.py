@@ -34,7 +34,7 @@ class HookBridgeTests(unittest.TestCase):
         result = subprocess.run([str(BINARY), "hook", source], input=json.dumps(payload),
                                 capture_output=True, text=True, env=self.env, timeout=3)
         self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout.strip(), "{}")
+        self.assertEqual(result.stdout.strip(), "" if source == "doubao" else "{}")
         self.assertEqual(result.stderr, "")
         return result
 
@@ -97,6 +97,39 @@ class HookBridgeTests(unittest.TestCase):
         self.assertEqual(self.events()[-1]["turn_id"], "prompt-3")
         self.assertEqual([e["state"] for e in self.events()],
                          ["running", "completed", "running", "failed", "running", "completed"])
+
+    def test_doubao_main_turn_and_privacy(self):
+        secret = "DO_NOT_SAVE_TEST_BODY"
+        root = {"agent_type": "main_agent", "agent_id": "test-main"}
+        self.hook("UserPromptSubmit", source="doubao", turn="", **root)
+        self.hook("UserPromptSubmit", source="doubao", agent_type="sub_agent", agent_id="child")
+        self.assertEqual(self.events(), [])
+        self.hook("UserPromptSubmit", source="doubao", prompt=secret, **root)
+        self.hook("Stop", source="doubao", turn="older", **root)
+        self.hook("Stop", source="doubao", agent_type="sub_agent", agent_id="child")
+        self.hook("PostToolUse", source="doubao", **root)
+        self.hook("Stop", source="doubao", last_assistant_message=secret, **root)
+        self.hook("Stop", source="doubao", **root)
+        self.assertEqual([(e["source"], e["turn_id"], e["state"]) for e in self.events()],
+                         [("doubao", "turn-1", "running"), ("doubao", "turn-1", "completed")])
+        for path in self.inbox.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(secret.encode(), path.read_bytes())
+
+    def test_doubao_optional_fields_and_content_free_diagnostics(self):
+        self.hook("Stop", source="doubao", turn=None)
+        self.assertEqual(self.events(), [])
+        self.hook("UserPromptSubmit", source="doubao", turn=None, runtime_type="local")
+        self.hook("Stop", source="doubao", turn=None, runtime_type="local")
+        self.hook("Stop", source="doubao", turn=None)
+        events = self.events()
+        self.assertEqual([e["state"] for e in events], ["running", "completed"])
+        self.assertEqual(events[0]["turn_id"], events[1]["turn_id"])
+        folder = self.inbox / ".doubao-diagnostics"
+        for stage in ("invoked", "running", "completed"):
+            marker = json.loads((folder / (stage + ".json")).read_text())
+            self.assertEqual(marker["stage"], stage)
+            self.assertEqual(set(marker), {"stage", "timestamp"})
 
     def test_interrupt_and_session_end_without_turn(self):
         self.hook("UserPromptSubmit")

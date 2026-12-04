@@ -48,6 +48,18 @@ final class RelayStore: ObservableObject {
     @Published var activeTab = 0
     @Published var mode: SignalMode = .hooks
     @Published var hookSource = "codex"
+    @Published private(set) var localAgentSource: String?
+    @Published private(set) var localAgentVerified = false
+    private var localAgentBinding: LocalAgentSource.Binding?
+
+    var lastLocalAgentSource: String { UserDefaults.standard.string(forKey: "localAgentSource.v1") ?? "" }
+
+    func selectLocalAgentSource(_ source: String?) {
+        localAgentSource = source
+        localAgentBinding = localAgentSource.map { LocalAgentSource.Binding(source: $0) }
+        localAgentVerified = false
+        if let source { UserDefaults.standard.set(source, forKey: "localAgentSource.v1") }
+    }
     @Published var state: AgentState = .idle
     @Published var listening = false
     @Published var windows: [ClientWindow] = []
@@ -55,6 +67,10 @@ final class RelayStore: ObservableObject {
     @Published var records: [SignalRecord] = []
     @Published var message = ""
     @Published var hookStatus = "尚未收到客户端事件"
+    @Published private(set) var doubaoHookVerification = DoubaoControls.HookVerification()
+    private static let doubaoConfirmationKey = "doubaoLifecyclePluginConfirmed.v1"
+    @Published private(set) var doubaoPluginConfirmed = UserDefaults.standard.bool(forKey: "doubaoLifecyclePluginConfirmed.v1")
+    @Published private(set) var doubaoPluginSaveNote = ""
     @Published var boundSession = ""
     @Published var probeReason = "未开始检测"
     @Published var probeControls: [String] = []
@@ -109,6 +125,11 @@ final class RelayStore: ObservableObject {
     private var lastPermissionCheck: TimeInterval = 0
     private var processedIDs = Set<String>()
     private let inboxWatcher = HookInboxDirectoryWatcher()
+    private let doubaoQueueWatcher = HookInboxDirectoryWatcher()
+    @Published private(set) var doubaoQueueNote = ""
+    private var doubaoQueueURL: URL? {
+        UserDefaults.standard.url(forKey: "doubaoLifecycleQueue.v1")
+    }
     private var inboxWatchGeneration: UInt64 = 0
 
     init() {
@@ -129,7 +150,9 @@ final class RelayStore: ObservableObject {
         hooks.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &subscriptions)
         agentMonitor.onEvent = { [weak self] event in
             MainActor.assumeIsolated {
-                guard let self, self.listening, self.mode != .demo else { return }
+                guard let self, self.listening, self.mode != .demo,
+                      event.source != AgentAppMonitor.sourcePrefix + DoubaoControls.desktopBundleID,
+                      event.source != AgentAppMonitor.sourcePrefix + DoubaoControls.workBundleID else { return }
                 self.consume(event)
             }
         }
@@ -171,26 +194,20 @@ final class RelayStore: ObservableObject {
         }
     }
 
-    var selectedWindow: ClientWindow? { windows.first { $0.id == selectedWindowID } }
+    var selectedWindow: ClientWindow? {
+        guard localAgentSource == nil else { return nil }
+        return windows.first { $0.id == selectedWindowID }
+    }
     var sessionCaption: String { boundSession.isEmpty ? "下一次新任务将绑定到这里" : "已绑定会话 · \(boundSession.prefix(8))" }
     var needsAttention: Bool { [.completed, .needsInput, .failed, .cancelled].contains(state) }
 
-    /// Extra desktop windows may be allowed locally for layout without being
-    /// advertised or monitored as supported products. This keeps internal apps
-    /// out of external builds while letting their own CLI hooks drive playback.
-    var extraLayoutBundleIDs: [String] {
-        let url = dataDirectory.appendingPathComponent("layout-clients.json")
-        guard let data = try? Data(contentsOf: url),
-              let values = try? JSONDecoder().decode([String].self, from: data) else { return [] }
-        return values.filter { $0.contains(".") && !$0.contains("/") && !$0.contains(" ") }
+    static func displayName(for window: ClientWindow) -> String {
+        SupportedAITool(hostBundleID: window.bundleID)?.displayName ?? window.appName
     }
 
-    /// Known window hosts for command-line agents; extra app bundle IDs are
-    /// user-local configuration and are never added to the public AI monitor.
+    /// Window hosts for the three supported desktop integrations.
     var appWindowBundleIDs: [String] {
-        let standard = AgentAppMonitor.standardClients.map(\.bundleID) + ["com.openai.ChatGPT", "com.apple.Terminal", "com.googlecode.iterm2"]
-        let custom = agentMonitor.customClients.map(\.bundleID)
-        return Array(Set(standard + custom + extraLayoutBundleIDs)).sorted()
+        SupportedAITool.allCases.flatMap(\.hostBundleIDs)
     }
 
     func refreshWindows() {
@@ -200,50 +217,6 @@ final class RelayStore: ObservableObject {
         windows = probe.windows(bundleIDs: appWindowBundleIDs)
         if windows.contains(where: { $0.id == currentID }) { selectedWindowID = currentID }
         else { selectedWindowID = windows.count == 1 ? windows[0].id : "" }
-    }
-
-    /// One click in the picker: pick this window and immediately continue
-    /// the blocked step. No second click needed.
-    func selectRelayWindow(_ id: String) {
-        guard launch.flow.status == .blocked, launch.flow.currentStep == .openAIClient else { return }
-        selectedWindowID = id
-        bringSelectedClientForward()
-        launch.advanceCurrentStep()
-    }
-
-    /// Picking a window should put that app on screen right away, with the
-    /// Vibe Fishing window staying above it.
-    private func bringSelectedClientForward() {
-        guard let window = windows.first(where: { $0.id == selectedWindowID }),
-              let app = NSRunningApplication(processIdentifier: window.pid) else { return }
-        app.activate()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-            NSApp.activate(ignoringOtherApps: true)
-        }
-    }
-
-    /// Adds any installed app the user chooses. It joins window layout and
-    /// generation scanning; its stop-button labels are unknown until tested.
-    func addCustomClient() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = false
-        panel.canChooseFiles = true
-        panel.allowedContentTypes = [.application]
-        panel.message = "选择要接入的 AI 应用"
-        guard panel.runModal() == .OK, let url = panel.url,
-              let bundleID = Bundle(url: url)?.bundleIdentifier else { return }
-        var ids = UserDefaults.standard.stringArray(forKey: "customClientBundleIDs.v1") ?? []
-        guard !ids.contains(bundleID) else { return }
-        ids.append(bundleID)
-        UserDefaults.standard.set(ids, forKey: "customClientBundleIDs.v1")
-        refreshWindows()
-    }
-
-    func removeCustomClient(bundleID: String) {
-        var ids = UserDefaults.standard.stringArray(forKey: "customClientBundleIDs.v1") ?? []
-        ids.removeAll { $0 == bundleID }
-        UserDefaults.standard.set(ids, forKey: "customClientBundleIDs.v1")
-        refreshWindows()
     }
 
     func requestAccessibility() {
@@ -266,7 +239,11 @@ final class RelayStore: ObservableObject {
             return
         }
         startInboxWatcher()
-        agentMonitor.start()
+        guard listening else { return }
+        if localAgentSource == nil {
+            startDoubaoQueueWatcher()
+            agentMonitor.start()
+        }
         message = "等待 AI 生成"
         // Video state is a pure function of agent state from the first second:
         // give the monitor one scan to see an agent that is already thinking
@@ -279,8 +256,12 @@ final class RelayStore: ObservableObject {
     }
 
     func stopListening() {
+        doubaoHookVerification = .init()
+        localAgentBinding = localAgentSource.map { LocalAgentSource.Binding(source: $0) }
+        localAgentVerified = false
         inboxWatchGeneration &+= 1
         inboxWatcher.stop()
+        doubaoQueueWatcher.stop()
         attention.dismiss()
         probe.stop()
         agentMonitor.stop()
@@ -341,6 +322,7 @@ final class RelayStore: ObservableObject {
     }
 
     func consume(_ event: AgentEvent) {
+        if let localAgentSource, event.source != localAgentSource { return }
         let key = AgentActivityHub.Key(source: event.source, sessionID: event.sessionID)
         let before = hub.entries[key]
         let actions = hub.consume(event, now: Date().timeIntervalSince1970)
@@ -348,11 +330,21 @@ final class RelayStore: ObservableObject {
         // Duplicates, stale tails and other rejected events change nothing visible.
         guard let after, after != before, after.state == event.state,
               before?.state != after.state || before?.turnID != after.turnID else { return }
+        if localAgentSource != nil {
+            localAgentBinding?.record(event)
+            guard localAgentBinding?.matches(source: event.source, sessionID: event.sessionID) == true,
+                  localAgentBinding?.turnID == event.turnID else { return }
+            if !localAgentVerified, localAgentBinding?.verifiedRound == true { localAgentVerified = true }
+        }
+        if event.source == "doubao" {
+            doubaoHookVerification.record(event)
+            if doubaoHookVerification.verifiedRound { confirmDoubaoPluginAdded() }
+        }
         let name = Self.sourceName(event.source)
         state = focusedAgentState
         boundSession = name
         manuallyPaused = hub.manuallyPaused
-        if mode != .demo { launch.recordAgentEvent() }
+        if mode != .demo && countsForPlayback(event.source, sessionID: event.sessionID) { launch.recordAgentEvent() }
         if event.state == .running { attention.dismiss() }
         if [.completed, .needsInput, .failed].contains(event.state) {
             attentionTarget = window(for: event.source, sessionID: event.sessionID)
@@ -377,20 +369,27 @@ final class RelayStore: ObservableObject {
         reconcilePlayback()
     }
 
-    /// Video follows exactly one agent: the selected AI app, which follows
-    /// focus. Command-line hook sources have no window and always count.
-    private func countsForPlayback(_ source: String) -> Bool {
-        guard source.hasPrefix(AgentAppMonitor.sourcePrefix),
-              let bundle = selectedWindow?.bundleID, !bundle.isEmpty else { return true }
-        return source == AgentAppMonitor.sourcePrefix + bundle
+    /// Video follows the integration corresponding to the selected window.
+    var selectedDoubao: Bool {
+        selectedWindow.map { DoubaoControls.supports($0.bundleID) } ?? false
+    }
+
+    private func countsForPlayback(_ source: String, sessionID: String) -> Bool {
+        if localAgentSource != nil { return localAgentBinding?.matches(source: source, sessionID: sessionID) == true }
+        // Each public integration has a single signal source. No event from
+        // another tool can change playback while this window is selected.
+        if let bundle = selectedWindow?.bundleID, let tool = SupportedAITool(hostBundleID: bundle) {
+            return tool.acceptsPlayback(source: source, selectedBundleID: bundle)
+        }
+        return source == "demo"
     }
 
     var focusedAgentRunning: Bool {
-        !hub.manuallyPaused && hub.entries.contains { countsForPlayback($0.key.source) && $0.value.state == .running }
+        !hub.manuallyPaused && hub.entries.contains { countsForPlayback($0.key.source, sessionID: $0.key.sessionID) && $0.value.state == .running }
     }
 
     private var focusedAgentState: AgentState {
-        let relevant = hub.entries.filter { countsForPlayback($0.key.source) }
+        let relevant = hub.entries.filter { countsForPlayback($0.key.source, sessionID: $0.key.sessionID) }
         if relevant.values.contains(where: { $0.state == .running }) { return .running }
         return relevant.values.max { $0.updatedAt < $1.updatedAt }?.state ?? .idle
     }
@@ -459,6 +458,7 @@ final class RelayStore: ObservableObject {
         switch source {
         case "codex": return "Codex"
         case "claude": return "Claude Code"
+        case "doubao": return "豆包工作"
         case "demo": return "演示"
         default: return source
         }
@@ -472,6 +472,8 @@ final class RelayStore: ObservableObject {
             if let exact = windows.first(where: { $0.id == sessionID }) { return exact }
             refreshWindows()
             if let exact = windows.first(where: { $0.id == sessionID }) { return exact }
+        } else if source == "doubao" {
+            return selectedDoubao ? selectedWindow : nil
         } else {
             bundle = source == "codex" ? "com.openai.codex" : nil
         }
@@ -489,17 +491,18 @@ final class RelayStore: ObservableObject {
 
     /// Switch the connected AI window from the companion strip at any time.
     func switchRelayWindow(_ id: String) {
-        guard id != selectedWindowID, windows.contains(where: { $0.id == id }) else { return }
+        guard id != selectedWindowID, let window = windows.first(where: { $0.id == id }) else { return }
         selectedWindowID = id
-        bringSelectedClientForward()
-        launch.rearrangeLayout()
+        dock.focus(window)
+        launch.arrangeAfterClientSwitch()
         reconcilePlayback()
     }
 
     /// When the user focuses another connected AI app, follow silently:
     /// update the anchor without moving any windows.
     private func autoSwitchFocus(to app: NSRunningApplication) {
-        guard let window = windows.first(where: { $0.pid == app.processIdentifier }),
+        guard selectedWindow?.pid != app.processIdentifier,
+              let window = windows.first(where: { $0.pid == app.processIdentifier }),
               window.id != selectedWindowID else { return }
         let previousBundle = selectedWindow?.bundleID
         selectedWindowID = window.id
@@ -516,11 +519,11 @@ final class RelayStore: ObservableObject {
             switch action {
             case .play:
                 if playback.kind == .mirror {
-                    if listening { mirror.request(.playing) }
+                    if listening { mirror.requestAutomaticPlayback(.playing) }
                 } else { playback.play() }
             case .pause:
                 if playback.kind == .mirror {
-                    if listening { mirror.request(.paused) }
+                    if listening { mirror.requestAutomaticPlayback(.paused) }
                 } else { playback.pause() }
             case .requestAttention:
                 completedTurns += 1
@@ -642,10 +645,80 @@ final class RelayStore: ObservableObject {
         }
     }
 
-    func revealHookInstructions() {
-        let readme = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/HOOKS.md")
-        if FileManager.default.fileExists(atPath: readme.path) { NSWorkspace.shared.open(readme) }
-        else { setupNotice = "接入说明在发布目录的“开始使用.txt”与源代码 docs/HOOKS.md 中" }
+    func confirmDoubaoPluginAdded() {
+        guard !doubaoPluginConfirmed else { return }
+        UserDefaults.standard.set(true, forKey: Self.doubaoConfirmationKey)
+        doubaoPluginConfirmed = true
+    }
+
+    func saveDoubaoPlugin() {
+        guard let source = Bundle.main.url(forResource: "Vibe-Fishing-Doubao-Hooks", withExtension: "zip") else {
+            doubaoPluginSaveNote = "此版本缺少插件 ZIP，请重新安装 Vibe Fishing。"
+            return
+        }
+        let panel = NSSavePanel()
+        panel.title = "保存豆包工作插件"
+        panel.prompt = "保存 ZIP"
+        panel.nameFieldStringValue = "Vibe-Fishing-状态接力.zip"
+        panel.allowedContentTypes = [.zip]
+        panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        do {
+            try Data(contentsOf: source).write(to: destination, options: .atomic)
+            doubaoPluginSaveNote = "已保存：\(destination.lastPathComponent)"
+        } catch {
+            doubaoPluginSaveNote = "未能保存 ZIP：\(error.localizedDescription)"
+        }
+    }
+
+    func selectDoubaoQueue() {
+        let panel = NSOpenPanel()
+        panel.title = "选择状态接力插件生成的 VibeFishingEvents 文件夹"
+        panel.canChooseDirectories = true; panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
+        guard folder.lastPathComponent == "VibeFishingEvents",
+              (try? folder.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false else {
+            doubaoQueueNote = "请选择 VibeFishingEvents 专用事件目录，不是插件安装目录。"; return
+        }
+        UserDefaults.standard.set(folder, forKey: "doubaoLifecycleQueue.v1")
+        if listening { startDoubaoQueueWatcher() } else { doubaoQueueNote = "备用事件目录已选择，开始监听后生效。" }
+    }
+
+    private func startDoubaoQueueWatcher() {
+        guard let folder = doubaoQueueURL, folder.lastPathComponent == "VibeFishingEvents" else { return }
+        do {
+            try doubaoQueueWatcher.start(at: folder) { [weak self] change in
+                guard let self, self.listening, self.mode == .hooks else { return }
+                guard case .contentsChanged = change else { self.doubaoQueueNote = "备用事件目录不可用，请重新选择。"; return }
+                self.readDoubaoQueue(folder)
+            }
+            doubaoQueueNote = "已监听备用事件目录。"
+        } catch { doubaoQueueNote = "备用事件目录无法读取，请重新选择。" }
+    }
+
+    private func readDoubaoQueue(_ folder: URL) {
+        // Read only this plugin's strictly named small event files. Never remove
+        // anything here; the plugin owns retention and both deliveries share an ID.
+        guard let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { return }
+        var events: [AgentEvent] = []
+        for file in files where file.lastPathComponent.hasPrefix("vf-") && file.pathExtension == "json" {
+            let id = String(file.deletingPathExtension().lastPathComponent.dropFirst(3))
+            guard UUID(uuidString: id) != nil, !processedIDs.contains(id) else { continue }
+            let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+            guard fd >= 0 else { continue }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            var info = stat()
+            guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == getuid(),
+                  info.st_size > 0, info.st_size <= 2048, let data = try? handle.read(upToCount: 2049), data.count <= 2048,
+                  let event = try? JSONDecoder().decode(AgentEvent.self, from: data), event.id == id,
+                  event.source == "doubao", event.state == .running || event.state == .completed,
+                  event.timestamp >= listenSince else { continue }
+            events.append(event)
+        }
+        for event in events.sorted(by: { $0.timestamp < $1.timestamp }) {
+            guard processedIDs.insert(event.id).inserted else { continue }; consume(event)
+        }
     }
 
     func revealInbox() { NSWorkspace.shared.open(inbox) }

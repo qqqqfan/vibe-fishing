@@ -4,7 +4,7 @@ import RelayCore
 
 // Resolve the property wrapper explicitly; the latest SDK also exports a
 // same-named macro whose plugin is not shipped in Command Line Tools.
-private typealias RelayViewState<Value> = SwiftUI.State<Value>
+typealias RelayViewState<Value> = SwiftUI.State<Value>
 
 /// Kept for call sites that predate the brand tokens.
 let relayTeal = VFTheme.accent
@@ -21,6 +21,7 @@ struct RelayMainView: View {
                     .font(.system(size: 14, weight: .semibold, design: .rounded))
                     .foregroundStyle(VFTheme.ink)
                 Spacer()
+                RelayInfoButton()
                 Button { settingsPresented = true } label: {
                     Image(systemName: "slider.horizontal.3").font(.system(size: 13, weight: .medium))
                         .foregroundStyle(VFTheme.ink)
@@ -94,38 +95,8 @@ struct RelaySettingsView: View {
                             store.launch.rearrange()
                         }.buttonStyle(VFSmallButtonStyle())
                     }
-                    settingsSection("自定义应用", symbol: "square.grid.2x2") {
-                        let custom = store.agentMonitor.customClients
-                        ForEach(custom, id: \.bundleID) { client in
-                            HStack(spacing: 10) {
-                                Image(nsImage: NSWorkspace.shared.icon(forFile:
-                                    NSWorkspace.shared.urlForApplication(withBundleIdentifier: client.bundleID)?.path ?? ""))
-                                    .resizable().frame(width: 18, height: 18)
-                                Text(client.name).font(.system(size: 13))
-                                Spacer()
-                                Button("移除") { store.removeCustomClient(bundleID: client.bundleID) }
-                                    .buttonStyle(VFSmallButtonStyle())
-                            }
-                        }
-                        Button("添加应用…") { store.addCustomClient() }.buttonStyle(VFSmallButtonStyle())
-                        footnote("自定义应用参与窗口排列与生成检测；按钮词表未校准时可能识别不到生成状态。")
-                    }
-                    if store.hooks.statuses.values.contains(where: { $0 != .notDetected }) {
-                        settingsSection("命令行工具", symbol: "terminal") {
-                            ForEach(HookInstaller.Agent.allCases.filter { store.hooks.statuses[$0] != .notDetected }) { agent in
-                                HStack {
-                                    Text(agent.displayName).font(.system(size: 13))
-                                    Spacer()
-                                    if store.hooks.statuses[agent] == .installed {
-                                        Button("移除") { store.hooks.uninstall(agent) }.buttonStyle(VFSmallButtonStyle())
-                                    } else {
-                                        Button(store.hooks.statuses[agent] == .broken ? "修复" : "接入") { store.hooks.install(agent) }
-                                            .buttonStyle(VFSmallButtonStyle())
-                                    }
-                                }
-                            }
-                            if !store.hooks.message.isEmpty { footnote(store.hooks.message) }
-                        }
+                    settingsSection("豆包工作接入", symbol: "link") {
+                        DoubaoHookSetupView(store: store)
                     }
                     HStack {
                         Button("导出诊断") { store.exportDiagnostics() }.buttonStyle(VFQuietButtonStyle())
@@ -166,6 +137,87 @@ struct RelaySettingsView: View {
     }
 }
 
+struct RelayInfoButton: View {
+    @RelayViewState private var presented = false
+
+    var body: some View {
+        Button { presented = true } label: {
+            Label("接入原理、隐私与免责声明", systemImage: "info.circle").labelStyle(.iconOnly)
+                .font(.system(size: 17)).foregroundStyle(VFTheme.accent).padding(5)
+        }.buttonStyle(.plain).help("接入原理、隐私与免责声明")
+            .sheet(isPresented: $presented) {
+                VStack(alignment: .leading, spacing: 15) {
+                    Text("接入原理与使用说明").font(.title2.bold())
+                    Text("ChatGPT 和 Claude 桌面版：通过 macOS 辅助功能识别任务状态，无需安装插件或配置命令行。")
+                    Text("豆包工作：插件在你发送消息时传出开始事件，在主 Agent 结束整轮任务时传出结束事件。Vibe Fishing 据此复播或暂停，不读取模型的内部思考。")
+                    Text("其他 Agent：只有能通过受支持的接口传递这两个事件，才可手动配置本地接入。不能传递时，不支持自动联动。")
+                    Text("隐私：接力桥接器仅在本机传递任务状态及关联标识，不保存或上传聊天正文；镜像音频仅用于判断是否播放，不录音。")
+                    Text("免责声明：本项目为独立开源项目，与相关 AI 工具、Apple 或视频平台无关联。客户端更新、权限变化或无声视频可能影响自动联动。")
+                    HStack { Spacer(); Button("完成") { presented = false }.keyboardShortcut(.defaultAction) }
+                }.font(.system(size: 13)).padding(24).frame(width: 410)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .foregroundStyle(VFTheme.ink).background(VFTheme.canvas)
+            }
+    }
+}
+
+struct DoubaoHookSetupView: View {
+    @ObservedObject var store: RelayStore
+    var onboarding = false
+
+    private var caption: String {
+        if onboarding { return "手动添加状态接力插件" }
+        if store.doubaoHookVerification.verifiedRound { return "已收到同一轮的开始和结束事件" }
+        if store.doubaoHookVerification.receivedStart { return "已收到开始事件，等待本轮结束" }
+        if store.doubaoPluginConfirmed { return "已确认添加 · 等待豆包工作事件" }
+        return "豆包工作需要手动添加插件"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label(caption, systemImage: store.doubaoHookVerification.verifiedRound ? "checkmark.circle" : "puzzlepiece.extension")
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer()
+                RelayInfoButton()
+            }
+            if onboarding || !store.doubaoHookVerification.verifiedRound {
+                Text("未安装插件时，豆包工作的任务状态无法与 iPhone 镜像中的短视频播放状态联动。")
+                    .font(.system(size: 12, weight: .medium)).fixedSize(horizontal: false, vertical: true)
+            }
+            if onboarding || !store.doubaoPluginConfirmed {
+                instructions
+            } else if !store.doubaoHookVerification.verifiedRound {
+                Text("开始监听后，在豆包工作发起一轮任务。若收不到事件，请检查插件是否启用，并在当前对话选择「Vibe Fishing 状态接力」试一次。")
+                    .font(.system(size: 12)).foregroundStyle(VFTheme.muted).fixedSize(horizontal: false, vertical: true)
+            }
+            if !onboarding {
+                DisclosureGroup("插件安装与排查") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if store.doubaoPluginConfirmed { instructions }
+                        Button("选择备用事件目录…") { store.selectDoubaoQueue() }.buttonStyle(VFSmallButtonStyle())
+                        if !store.doubaoQueueNote.isEmpty { Text(store.doubaoQueueNote).font(.caption) }
+                    }.padding(.top, 6)
+                }.font(.system(size: 12))
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var instructions: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("1. 保存「Vibe Fishing 状态接力」插件 ZIP（不要解压）。")
+            Button { store.saveDoubaoPlugin() } label: {
+                Label("保存插件 ZIP…", systemImage: "arrow.down.to.line")
+            }.buttonStyle(VFSmallButtonStyle())
+            if !store.doubaoPluginSaveNote.isEmpty {
+                Text(store.doubaoPluginSaveNote).font(.caption)
+            }
+            Text("2. 在豆包工作左侧打开「插件·技能·伙伴」，点击右上角「+ 添加」→「上传插件」，选择刚保存的 ZIP。")
+            if onboarding { Text("3. 添加成功后，回到 Vibe Fishing 继续连接。已添加过可直接继续。") }
+        }.font(.system(size: 12)).foregroundStyle(VFTheme.muted).fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 /// Keep the switch on the trailing edge in both settings and guided steps.
 struct RelaySwitchRow: View {
     let title: String
@@ -188,8 +240,7 @@ struct RelayUsageInstructions: View {
     @ObservedObject var mirror: MirrorController
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            Text("让你在AI工具（如ChatGPT、Claude、Cursor）处理任务时尽情摸鱼，通过Macbook自带的iPhone镜像自动连播手机中的竖屏短视频（如抖音、小红书、bilibili、红果短剧等）；")
-            Text("AI完成当前任务时自动暂停视频、提醒你返回工作；AI开始处理工作时，短视频自动复播让你继续摸鱼。")
+            Text("AI 处理任务时自动播放，任务结束时暂停。")
             Text(mirror.shortcutLabel == "未设置" ? "可在设置中录入快捷键，手动暂停/播放视频" : "按下快捷键\(mirror.shortcutLabel)（可在设置中设置）可手动暂停/播放视频")
                 .foregroundStyle(VFTheme.muted)
         }.font(.system(size: 13)).lineSpacing(3)
@@ -227,7 +278,7 @@ struct PlaybackShortcutRecorder: View {
                 .buttonStyle(.plain)
                 Button("恢复 Fn") { mirror.restorePlaybackShortcut() }.buttonStyle(VFSmallButtonStyle())
             }
-            Text(mirror.recordingShortcut ? "按 Fn 或组合键（如 ⌃⌥Space）。Esc 取消，Delete 清除。" : "点击右侧快捷键后录入；连接后按一次切换视频播放 / 暂停。")
+            Text(mirror.recordingShortcut ? "按 Fn 或组合键（如 ⌃⌥Space）。Esc 取消，Delete 清除。" : "此快捷键只用于手动播放 / 暂停；修改或清除它不影响自动联动。")
                 .font(.system(size: 11)).foregroundStyle(VFTheme.muted)
             Text("组合键须包含 ⌘、⌃ 或 ⌥。请避开系统及 AI 应用快捷键；Fn 可能同时触发系统功能。")
                 .font(.system(size: 11)).foregroundStyle(VFTheme.muted)
@@ -246,18 +297,23 @@ struct CompanionView: View {
                 Circle().fill(store.launch.isStarted ? VFTheme.accent : VFTheme.outline.opacity(0.45))
                     .frame(width: 6, height: 6)
                     .help(store.launch.isStarted ? "AI 工具与 iPhone 镜像已连接" : store.launch.detail)
-                Menu {
-                    ForEach(store.windows) { window in
-                        Button(window.appName + (window.title.isEmpty ? "" : " · " + window.title)) {
-                            store.switchRelayWindow(window.id)
+                if let source = store.localAgentSource {
+                    Text(source).font(.system(size: 12, weight: .medium)).lineLimit(1)
+                        .help("本地事件来源")
+                } else {
+                    Menu {
+                        ForEach(store.windows) { window in
+                            Button(RelayStore.displayName(for: window) + (window.title.isEmpty ? "" : " · " + window.title)) {
+                                store.switchRelayWindow(window.id)
+                            }
                         }
-                    }
-                } label: {
-                    Text(store.selectedWindow?.appName ?? "AI 工具")
-                        .font(.system(size: 12, weight: .medium))
-                        .lineLimit(1)
-                }.menuStyle(.borderlessButton).fixedSize()
-                    .help("切换关联的 AI 工具窗口")
+                    } label: {
+                        Text(store.selectedWindow.map { RelayStore.displayName(for: $0) } ?? "AI 工具")
+                            .font(.system(size: 12, weight: .medium))
+                            .lineLimit(1)
+                    }.menuStyle(.borderlessButton).fixedSize()
+                        .help("点工具名切换 AI 窗口")
+                }
                 Text(aiStatusText)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(store.state == .running ? VFTheme.accent : VFTheme.ink)
@@ -295,8 +351,9 @@ struct CompanionView: View {
     }
 
     private var aiStatusText: String {
+        if store.localAgentSource != nil && !store.localAgentVerified && store.state == .idle { return "待验证事件" }
         switch store.state {
-        case .running: return "思考中"
+        case .running: return "任务进行中"
         case .completed: return "等待响应"
         case .needsInput: return "等待确认"
         case .failed: return "出错"

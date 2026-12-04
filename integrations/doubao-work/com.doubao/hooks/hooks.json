@@ -1,0 +1,6 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "python3 \"$PLUGIN_ROOT/com.doubao/hooks/scripts/dispatch.py\" UserPromptSubmit", "timeout": 3, "async": false}]}],
+    "Stop": [{"hooks": [{"type": "command", "command": "python3 \"$PLUGIN_ROOT/com.doubao/hooks/scripts/dispatch.py\" Stop", "timeout": 3, "async": true}]}]
+  }
+}

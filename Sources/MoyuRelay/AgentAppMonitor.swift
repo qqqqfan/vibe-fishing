@@ -20,28 +20,11 @@ final class AgentAppMonitor: @unchecked Sendable {
         let name: String
     }
 
-    static let standardClients: [Client] = [
-        Client(bundleID: "com.openai.codex", name: "ChatGPT / Codex"),
-        Client(bundleID: "com.openai.chat", name: "ChatGPT"),
-        Client(bundleID: "com.anthropic.claudefordesktop", name: "Claude"),
-        Client(bundleID: "com.todesktop.230313mzl4w4u92", name: "Cursor")
-    ]
-
-    /// Apps the user added themselves. They are scanned for generation state
-    /// like the built-ins, but the button vocabulary is not calibrated for them:
-    /// detection may not work until their stop-button labels are learned.
-    var customClients: [Client] {
-        let ids = UserDefaults.standard.stringArray(forKey: "customClientBundleIDs.v1") ?? []
-        return ids.compactMap { bundleID in
-            guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID),
-                  let bundle = Bundle(url: url) else { return nil }
-            let name = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
-                ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String) ?? bundleID
-            return Client(bundleID: bundleID, name: name)
-        }
+    static let standardClients: [Client] = [SupportedAITool.chatGPT, .claudeDesktop].flatMap { tool in
+        tool.hostBundleIDs.map { Client(bundleID: $0, name: tool.displayName) }
     }
 
-    var clients: [Client] { Self.standardClients + customClients }
+    private var clients: [Client] { Self.standardClients }
     static let sourcePrefix = "app:"
 
     /// Delivered on the main queue.
@@ -61,6 +44,7 @@ final class AgentAppMonitor: @unchecked Sendable {
     private var prepared = Set<pid_t>()
     private var prepareAttempts: [pid_t: TimeInterval] = [:]
     private var vocabulary = ControlVocabulary.standard
+    private var extraVocabulary: ControlVocabulary?
     private var vocabularyStamp: Date?
     private var lastVocabularyCheck: TimeInterval = 0
     private var calibrationLabels: [String: String] = [:]
@@ -156,6 +140,10 @@ final class AgentAppMonitor: @unchecked Sendable {
                 lastSeen[key] = now
                 windowBundles[key] = target.bundleID
                 let result = observe(window, key: key, target: target)
+                if let signal = result.doubaoSignal, calibrationLabels[key] != signal {
+                    calibrationLabels[key] = signal
+                    log("signal \(target.bundleID) \(key) \(signal)")
+                }
                 if writeStats {
                     log("stats \(target.bundleID) \(key) method=\(result.method) nodes=\(result.nodes) buttons=\(result.buttons) ms=\(Int(result.ms)) readable=\(result.observation.readable)")
                 }
@@ -196,12 +184,28 @@ final class AgentAppMonitor: @unchecked Sendable {
         var nodes = 0
         var buttons = 0
         var ms = 0.0
+        var doubaoSignal: String?
     }
 
     private func observe(_ window: AXUIElement, key: String, target: Target) -> ScanResult {
         var result = ScanResult()
         let started = ProcessInfo.processInfo.systemUptime
         defer { result.ms = (ProcessInfo.processInfo.systemUptime - started) * 1000 }
+        if DoubaoControls.supports(target.bundleID) {
+            // A shell window can have multiple web areas (sidebar and conversation).
+            // Never pin the first one and mistake a sidebar for a completed turn.
+            let walked = walk(window, searchWebAreas: true)
+            result.method = "doubao-window"
+            result.nodes = walked.nodes
+            result.buttons = walked.labels.count
+            result.observation = DoubaoControls.observation(buttons: walked.labels, complete: walked.complete,
+                                                           identifiers: walked.identifiers, extra: extraVocabulary)
+            let stopID = walked.identifiers.contains { $0.0 == .stop && $0.1 }
+            let sendID = walked.identifiers.contains { $0.0 == .send }
+            result.doubaoSignal = "stop=\(result.observation.stopVisible) approval=\(result.observation.approvalVisible) stopID=\(stopID) sendID=\(sendID) ready=\(result.observation.readable && !result.observation.stopVisible && !result.observation.approvalVisible) complete=\(walked.complete)"
+            // Only classified state and aggregate counts leave this path.
+            return result
+        }
         var labels: [(String, Bool)] = []
         var complete = false
         if let area = webAreas[key], let found = searchButtons(in: area) {
@@ -241,25 +245,32 @@ final class AgentAppMonitor: @unchecked Sendable {
 
     /// Chromium answers this in one call instead of thousands of tree hops.
     private func searchButtons(in area: AXUIElement) -> [(String, Bool)]? {
-        let query: [String: Any] = ["AXSearchKey": "AXButtonSearchKey", "AXResultsLimit": 600,
+        matchingButtons(in: area)?.flatMap(Self.buttonLabels)
+    }
+
+    private func matchingButtons(in area: AXUIElement, requireComplete: Bool = false) -> [AXUIElement]? {
+        let limit = 600
+        let query: [String: Any] = ["AXSearchKey": "AXButtonSearchKey", "AXResultsLimit": limit,
                                     "AXDirection": "AXDirectionNext", "AXVisibleOnly": false,
                                     "AXImmediateDescendantsOnly": false]
         var raw: CFTypeRef?
         let status = AXUIElementCopyParameterizedAttributeValue(area, "AXUIElementsForSearchPredicate" as CFString,
                                                                 query as CFDictionary, &raw)
-        guard status == .success, let buttons = raw as? [AXUIElement] else { return nil }
-        return buttons.flatMap(Self.buttonLabels)
+        guard status == .success, let buttons = raw as? [AXUIElement],
+              !requireComplete || buttons.count < limit else { return nil }
+        return buttons
     }
 
     private struct Walk {
         var labels: [(String, Bool)] = []
+        var identifiers: [(DoubaoControls.Signal, Bool)] = []
         var nodes = 0
         var complete = true
         var webArea: AXUIElement?
     }
 
     /// Bounded breadth-first walk, newest content first (composers sit at the end).
-    private func walk(_ root: AXUIElement) -> Walk {
+    private func walk(_ root: AXUIElement, searchWebAreas: Bool = false) -> Walk {
         var walk = Walk()
         let deadline = ProcessInfo.processInfo.systemUptime + 0.08
         var queue: [AXUIElement] = [root]
@@ -275,9 +286,22 @@ final class AgentAppMonitor: @unchecked Sendable {
             index += 1
             walk.nodes += 1
             let role = Self.string(node, kAXRoleAttribute as String) ?? ""
-            if role == "AXWebArea", walk.webArea == nil { walk.webArea = node }
+            if role == "AXWebArea" {
+                if searchWebAreas, let buttons = matchingButtons(in: node, requireComplete: true), !buttons.isEmpty {
+                    for button in buttons { Self.collectDoubaoButton(button, into: &walk) }
+                    if ProcessInfo.processInfo.systemUptime >= deadline, index < queue.count {
+                        // A busy web area must not turn a temporarily incomplete scan into “done”.
+                        walk.complete = false
+                    }
+                    continue
+                }
+                if walk.webArea == nil { walk.webArea = node }
+            } else if role.isEmpty && searchWebAreas {
+                walk.complete = false
+            }
             if role == kAXButtonRole as String || role == kAXMenuButtonRole as String {
-                walk.labels += Self.buttonLabels(node)
+                if searchWebAreas { Self.collectDoubaoButton(node, into: &walk) }
+                else { walk.labels += Self.buttonLabels(node) }
             }
             if skip.contains(role) { continue }
             var raw: CFTypeRef?
@@ -289,6 +313,31 @@ final class AgentAppMonitor: @unchecked Sendable {
             }
         }
         return walk
+    }
+
+    private static func collectDoubaoButton(_ node: AXUIElement, into walk: inout Walk) {
+        // Batch these AX reads; a busy Chromium window can have hundreds of buttons.
+        // Never request AXValue, selected text, or any message body.
+        let attributes = [kAXEnabledAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+                          kAXHelpAttribute, "AXIdentifier", "AXDOMIdentifier"]
+        var raw: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(node, attributes as CFArray,
+                                                    AXCopyMultipleAttributeOptions(rawValue: 0), &raw) == .success,
+              let values = raw as? [Any], values.count == attributes.count else {
+            walk.complete = false
+            return
+        }
+        let enabled = (values[0] as? Bool) ?? true
+        for value in values[1...3] {
+            if let label = value as? String, !label.isEmpty, label.count <= 40 {
+                walk.labels.append((label, enabled))
+            }
+        }
+        for value in values[4...5] {
+            if let id = value as? String, let signal = DoubaoControls.identifierSignal(id) {
+                walk.identifiers.append((signal, enabled))
+            }
+        }
     }
 
     private static func buttonLabels(_ node: AXUIElement) -> [(String, Bool)] {
@@ -325,9 +374,11 @@ final class AgentAppMonitor: @unchecked Sendable {
         vocabularyStamp = stamp
         guard let stamp, let data = try? Data(contentsOf: url),
               let extra = try? JSONDecoder().decode(ControlVocabulary.self, from: data) else {
+            extraVocabulary = nil
             vocabulary = .standard
             return
         }
+        extraVocabulary = extra
         vocabulary = ControlVocabulary.standard.merged(with: extra)
         log("vocabulary reloaded \(stamp.timeIntervalSince1970) stop=\(extra.stop.count) approval=\(extra.approval.count)")
     }

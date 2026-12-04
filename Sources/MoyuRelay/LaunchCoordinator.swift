@@ -30,6 +30,7 @@ final class LaunchCoordinator: ObservableObject {
     private var task: Task<Void, Never>?
     private var followTask: Task<Void, Never>?
     private var rearrangeTask: Task<Void, Never>?
+    private var clientSwitchLayoutPending = false
     private var following = false
     private var lastFollow: TimeInterval = 0
     private var agentApp: NSRunningApplication?
@@ -62,6 +63,16 @@ final class LaunchCoordinator: ObservableObject {
 
     func observePermissionChanges() {
         guard let store else { return }
+        didLaunchSubscription = NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)
+            .sink { [weak self] note in
+                guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      let bundleID = app.bundleIdentifier, DoubaoControls.supports(bundleID) else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.flow.currentStep == .openAIClient, self.flow.status == .blocked,
+                          self.pendingDoubaoClient == nil else { return }
+                    self.startOrRetry()
+                }
+            }
         permissionSubscription = store.permissions.$accessibilityGranted
             .sink { [weak self] granted in
             Task { @MainActor [weak self] in
@@ -112,12 +123,33 @@ final class LaunchCoordinator: ObservableObject {
     var isStarted: Bool { flow.status == .ready }
     var needsVideoConfirmation: Bool { flow.status == .blocked && (flow.currentStep == .connectPlayback || flow.currentStep == .openPreferredPhoneApp) }
     var needsPhoneSelection: Bool { flow.status == .blocked && flow.currentStep == .openPreferredPhoneApp }
+    private var preferLocalAgent = false
+
+    func startLocalAgentSetup() {
+        guard flow.status == .idle || flow.status == .cancelled else { return }
+        preferLocalAgent = true
+        startOrRetry()
+    }
+
+    func chooseLocalAgent(_ input: String) {
+        guard let source = LocalAgentSource.validate(input), flow.currentStep == .openAIClient,
+              let command = flow.retry(), let store else { return }
+        pendingDoubaoClient = nil
+        preferLocalAgent = false
+        store.selectLocalAgentSource(source)
+        run(command)
+    }
+
     func startOrRetry() {
         guard !isBusy, !isStarted else { return }
         let command: LaunchStepCommand?
         if flow.status == .blocked { command = flow.retry() }
         else {
+            connectedClientName = nil
+            clientOptions = []
+            agentApp = nil
             store?.stopListening()
+            store?.selectLocalAgentSource(nil)
             store?.mirror.controlEnabled = false
             store?.mirror.window = nil
             store?.mirror.point = nil
@@ -140,6 +172,9 @@ final class LaunchCoordinator: ObservableObject {
         task?.cancel()
         followTask?.cancel()
         rearrangeTask?.cancel()
+        clientSwitchLayoutPending = false
+        pendingDoubaoClient = nil
+        preferLocalAgent = false
         flow.cancel()
         store?.stopListening()
         store?.mirror.controlEnabled = false
@@ -178,6 +213,11 @@ final class LaunchCoordinator: ObservableObject {
             manuallyOpened = false
             store?.mirror.window = nil
         }
+        clientSwitchLayoutPending = false
+        if step == .grantPermissions || step == .openAIClient {
+            pendingDoubaoClient = nil
+        }
+        if step == .openAIClient { refreshClientOptions() }
         detail = reason
         store?.onNeedsGuidance?()
     }
@@ -200,63 +240,141 @@ final class LaunchCoordinator: ObservableObject {
     func recordAgentEvent() { _ = flow.recordAgentEvent() }
     func listeningChanged(_ listening: Bool) { flow.resetAgentConnection(isListening: listening) }
 
-    /// Every AI app installed on this Mac, running or not, for the picker.
-    var installableClients: [(name: String, bundleID: String, url: URL, running: Bool)] {
-        let runningIDs = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
-        let clients = store?.agentMonitor.clients ?? AgentAppMonitor.standardClients
-        var seen = Set<String>()
-        return clients.compactMap { client in
-            guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: client.bundleID),
-                  seen.insert(url.path).inserted else { return nil }
-            return (name: client.name, bundleID: client.bundleID, url: url,
-                    running: runningIDs.contains(client.bundleID))
+    struct ClientOption: Identifiable {
+        var id: String { bundleID }
+        let bundleID: String
+        let name: String
+        let url: URL
+        let running: Bool
+    }
+
+    @Published private(set) var clientOptions: [ClientOption] = []
+    @Published private(set) var connectedClientName: String?
+    @Published private(set) var pendingDoubaoClient: ClientOption?
+    private var didLaunchSubscription: AnyCancellable?
+    var runningClients: [ClientOption] { clientOptions.filter(\.running) }
+
+    func refreshClientOptions() {
+        guard let store else { return }
+        store.refreshWindows()
+        let running = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }
+        clientOptions = SupportedAITool.allCases.compactMap { tool in
+            let options = tool.hostBundleIDs.compactMap { id -> ClientOption? in
+                let app = running.first { $0.bundleIdentifier == id }
+                guard let url = app?.bundleURL ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: id),
+                      let actualID = Bundle(url: url)?.bundleIdentifier,
+                      tool.hostBundleIDs.contains(actualID) else { return nil }
+                return ClientOption(bundleID: actualID, name: tool.displayName, url: url,
+                                    running: running.contains { $0.bundleIdentifier == actualID })
+            }
+            return options.first { option in
+                option.running && store.windows.contains { $0.bundleID == option.bundleID }
+            } ?? options.first(where: { $0.running }) ?? options.first
         }
     }
 
-    @Published private(set) var openingClientID: String?
+    func chooseClient(_ client: ClientOption) {
+        guard flow.currentStep == .openAIClient, let command = flow.retry() else { return }
+        preferLocalAgent = false
+        store?.selectLocalAgentSource(nil)
+        pendingDoubaoClient = nil
+        run(command, chosenClientID: client.bundleID)
+    }
 
-    /// Picker action: open the app if it is not running, or bring it forward
-    /// and ask it for a window if it is (the reopen event that a Dock click
-    /// sends). Once its window appears, select it and continue the step.
-    func chooseClient(bundleID: String) {
-        guard let store, openingClientID == nil,
-              let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return }
-        openingClientID = bundleID
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.activates = true
-        configuration.createsNewApplicationInstance = false
-        configuration.promptsUserIfNeeded = false
-        NSWorkspace.shared.openApplication(at: url, configuration: configuration) { _, _ in }
-        Task { @MainActor [weak self] in
-            defer { self?.openingClientID = nil }
-            let deadline = Date().addingTimeInterval(10)
-            while Date() < deadline {
-                try? await Task.sleep(nanoseconds: 400_000_000)
-                guard let self else { return }
-                guard self.flow.currentStep == .openAIClient else { return }
-                store.refreshWindows()
-                if let window = store.windows.first(where: { $0.bundleID == bundleID && $0.liveFrame != nil }) {
-                    store.selectedWindowID = window.id
-                    NSApp.activate(ignoringOtherApps: true)
-                    self.advanceCurrentStep()
-                    return
+    func chooseAnotherClient() {
+        pendingDoubaoClient = nil
+        detail = "请选择要连接的 AI 工具。"
+        refreshClientOptions()
+    }
+
+    func openPendingDoubao() {
+        guard let client = pendingDoubaoClient, flow.currentStep == .openAIClient, flow.status == .blocked else { return }
+        NSWorkspace.shared.openApplication(at: client.url, configuration: NSWorkspace.OpenConfiguration()) { [weak self] _, error in
+            if let error {
+                let message = error.localizedDescription
+                Task { @MainActor [weak self] in
+                    guard self?.pendingDoubaoClient?.bundleID == client.bundleID else { return }
+                    self?.detail = "未能打开豆包工作：\(message)"
                 }
             }
-            NSApp.activate(ignoringOtherApps: true)
         }
     }
 
-    func openClient(bundleID: String) {
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return }
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.activates = true
-        configuration.createsNewApplicationInstance = false
-        configuration.promptsUserIfNeeded = false
-        NSWorkspace.shared.openApplication(at: url, configuration: configuration) { _, _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                NSApp.activate(ignoringOtherApps: true)
-            }
+    func confirmDoubaoPlugin() {
+        guard let client = pendingDoubaoClient, flow.currentStep == .openAIClient,
+              flow.status == .blocked, let store else { return }
+        store.confirmDoubaoPluginAdded()
+        chooseClient(client)
+    }
+
+    private func connectClient(_ command: LaunchStepCommand, chosenID: String?) async -> String? {
+        guard let store else { return "应用尚未准备好。" }
+        if store.localAgentSource != nil {
+            agentApp = nil
+            connectedClientName = "其他 Agent · 本地事件"
+            return nil
         }
+        refreshClientOptions()
+        if preferLocalAgent { return "填写 Agent 发送事件时使用的来源名称。" }
+        let decision = LaunchClientDecision(runningBundleIDs: runningClients.map(\.bundleID), chosenBundleID: chosenID)
+        let client: ClientOption
+        switch decision {
+        case .chooseInstalled: return "请选择 ChatGPT、Claude 桌面版或豆包工作。"
+        case .chooseRunning: return "选择你这次要连接的 AI 工具。"
+        case .connect(let id):
+            guard let option = clientOptions.first(where: { $0.bundleID == id })
+                    ?? clientOptions.first(where: { $0.name == SupportedAITool(hostBundleID: id)?.displayName }) else {
+                return "找不到刚才选择的应用，请重新选择。"
+            }
+            client = option
+        }
+
+        guard let tool = SupportedAITool(hostBundleID: client.bundleID) else { return "请选择支持的 AI 工具。" }
+        if tool.needsDoubaoSetup(userConfirmed: store.doubaoPluginConfirmed,
+                                 verifiedRound: store.doubaoHookVerification.verifiedRound) {
+            pendingDoubaoClient = client
+            return "首次连接豆包工作，需要先手动添加状态接力插件。"
+        }
+
+        func usableWindow() -> ClientWindow? {
+            let windows = store.windows.filter { $0.bundleID == client.bundleID }
+            func usable(_ window: ClientWindow) -> Bool {
+                guard let app = NSRunningApplication(processIdentifier: window.pid) else { return false }
+                return !app.isHidden && !app.isTerminated && !Self.isMinimized(window) && window.liveFrame != nil
+            }
+            return windows.first { $0.id == store.selectedWindowID && usable($0) }
+                ?? windows.first(where: usable)
+        }
+
+        var window = usableWindow()
+        if window == nil {
+            detail = "正在打开“\(client.name)”的窗口…"
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.activates = true
+            configuration.createsNewApplicationInstance = false
+            configuration.promptsUserIfNeeded = false
+            do {
+                _ = try await NSWorkspace.shared.openApplication(at: client.url, configuration: configuration)
+            } catch { return "无法打开“\(client.name)”：\(error.localizedDescription)" }
+            let deadline = Date().addingTimeInterval(10)
+            while flow.canExecute(command), !Task.isCancelled {
+                store.refreshWindows()
+                window = usableWindow()
+                if window != nil || Date() >= deadline { break }
+                try? await Task.sleep(nanoseconds: 350_000_000)
+            }
+            guard flow.canExecute(command), !Task.isCancelled else { return nil }
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        guard let window, let app = NSRunningApplication(processIdentifier: window.pid) else {
+            refreshClientOptions()
+            return "未找到“\(client.name)”的可用窗口。请在应用里打开主窗口，再重新检查。"
+        }
+        store.selectedWindowID = window.id
+        if chosenID != nil { store.dock.focus(window) }
+        agentApp = app
+        connectedClientName = client.name
+        return nil
     }
 
     /// One-click layout from the main window and the menu bar.
@@ -354,6 +472,10 @@ final class LaunchCoordinator: ObservableObject {
 
     func tick() {
         checkConnectionHealth()
+        if clientSwitchLayoutPending && !following && !arranging {
+            clientSwitchLayoutPending = false
+            arrangeAfterClientSwitch()
+        }
         guard isStarted, keepTogether, autoArrangeWindows, !following, !arranging,
               Date().timeIntervalSince1970 - lastFollow > 1,
               let store, let agent = store.selectedWindow, let mirror = store.mirror.window else { return }
@@ -387,6 +509,15 @@ final class LaunchCoordinator: ObservableObject {
         }
     }
 
+    func arrangeAfterClientSwitch() {
+        guard isStarted, autoArrangeWindows, store?.playback.kind == .mirror else { return }
+        if following || arranging {
+            clientSwitchLayoutPending = true
+        } else {
+            rearrange()
+        }
+    }
+
     func rearrange() {
         guard !isBusy, !arranging, !following, let store, let agent = store.selectedWindow,
               let mirror = store.dock.mirrorWindows().first ?? store.mirror.window else { return }
@@ -413,14 +544,14 @@ final class LaunchCoordinator: ObservableObject {
         }
     }
 
-    private func run(_ first: LaunchStepCommand) {
+    private func run(_ first: LaunchStepCommand, chosenClientID: String? = nil) {
         task?.cancel()
         task = Task { [weak self] in
             guard let self else { return }
             var next: LaunchStepCommand? = first
             while let command = next, !Task.isCancelled, self.flow.canExecute(command) {
                 self.detail = self.stepTitle(command.step)
-                let failure = await self.execute(command)
+                let failure = await self.execute(command, chosenClientID: chosenClientID)
                 guard !Task.isCancelled, self.flow.canExecute(command) else { return }
                 if let failure {
                     let recovery = self.recoveryStep(for: command.step)
@@ -442,7 +573,7 @@ final class LaunchCoordinator: ObservableObject {
         }
     }
 
-    private func execute(_ command: LaunchStepCommand) async -> String? {
+    private func execute(_ command: LaunchStepCommand, chosenClientID: String?) async -> String? {
         guard let store else { return "应用尚未准备好，请重新开启。" }
         switch command.step {
         case .grantPermissions:
@@ -454,23 +585,7 @@ final class LaunchCoordinator: ObservableObject {
                 return "在系统设置中允许“Vibe Fishing”使用辅助功能。"
             }
         case .openAIClient:
-            // Require at least one on-screen AI window. Minimized or hidden
-            // windows cannot be scanned or arranged and must not silently
-            // auto-pass; with none visible the step stays at the picker so the
-            // user can open or restore one.
-            store.refreshWindows()
-            let visible = store.windows.filter { $0.liveFrame != nil }
-            if visible.isEmpty {
-                return "选择要使用的 AI 应用。"
-            }
-            if store.selectedWindowID.isEmpty || !visible.contains(where: { $0.id == store.selectedWindowID }) {
-                let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-                let pick = visible.first(where: { $0.pid == frontPID }) ?? visible.first
-                store.selectedWindowID = pick?.id ?? ""
-            }
-            if let pid = store.selectedWindow?.pid {
-                agentApp = NSRunningApplication(processIdentifier: pid)
-            }
+            return await connectClient(command, chosenID: chosenClientID)
         case .openPhoneMirror:
             guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.ScreenContinuity") else {
                 return "未找到 iPhone 镜像。需要 macOS 15 及以上。"
@@ -495,8 +610,9 @@ final class LaunchCoordinator: ObservableObject {
             }
             return "锁定 iPhone，在镜像中完成连接。若首次使用：确认两台设备登录同一 Apple 账户、连同一 Wi-Fi、蓝牙已开启。iPhone 重启后需先解锁一次再锁屏。"
         case .arrangeWindows:
+            if store.localAgentSource != nil { return nil }
             guard AccessibilityProbe.isTrusted else { return "请先允许辅助功能。" }
-            guard let agentApp else { return "请打开 AI 应用或 Claude Code 所在的终端窗口，再重新连接。" }
+            guard let agentApp else { return "请打开所选 AI 应用的窗口，再重新连接。" }
             var candidates: [ClientWindow] = []
             for _ in 0..<5 {
                 guard flow.canExecute(command), !Task.isCancelled else { return nil }
@@ -506,7 +622,7 @@ final class LaunchCoordinator: ObservableObject {
                 try? await Task.sleep(nanoseconds: 300_000_000)
             }
             guard let initial = candidates.first(where: { $0.id == store.selectedWindowID }) ?? candidates.first else {
-                return "无法读取 AI 或终端窗口。请确认辅助功能已授权。"
+                return "无法读取 AI 应用的窗口。请确认辅助功能已授权。"
             }
             var selected = initial
             store.selectedWindowID = selected.id

@@ -126,16 +126,47 @@ private func withSessionLock<T>(_ path: String, body: () throws -> T) throws -> 
     return try body()
 }
 
+// One file per fixed stage, with no payload, identifiers, or transcript paths.
+// Best effort: even a sandbox denial must not block a Doubao turn.
+private enum DoubaoStage: String, Encodable {
+    case invoked, invalidInput, bridgeError, ignored, running, completed
+}
+
+private func recordDoubao(_ stage: DoubaoStage) {
+    struct Marker: Encodable { let stage: DoubaoStage; let timestamp: Double }
+    do {
+        let inbox = try inboxPath()
+        try ensureDirectory(inbox)
+        let folder = inbox + "/.doubao-diagnostics"
+        try ensureDirectory(folder)
+        try writeAtomically(Marker(stage: stage, timestamp: Date().timeIntervalSince1970),
+                            to: folder + "/" + stage.rawValue + ".json")
+    } catch { /* Never affect the caller, even if local writes are denied. */ }
+}
+
 private func hook(_ source: String) throws {
-    guard source == "codex" || source == "claude" else { throw BridgeError.invalidInput }
+    guard ["codex", "claude", "doubao"].contains(source) else { throw BridgeError.invalidInput }
+    if source == "doubao" { recordDoubao(.invoked) }
     let data = try readInput()
-    guard let input = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+    guard let input = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
           let name = identifier(input["hook_event_name"]),
           let session = identifier(input["session_id"]) else { throw BridgeError.invalidInput }
 
-    // agent_type alone can also describe Claude's main --agent; agent_id identifies children.
-    guard !name.hasPrefix("Subagent"), input["agent_id"] == nil || input["agent_id"] is NSNull,
-          input["agent_transcript_path"] == nil || input["agent_transcript_path"] is NSNull else { return }
+    if source == "doubao" {
+        // Both extra fields are optional in Doubao. UserPromptSubmit and Stop
+        // bracket the main turn; reject a child if its type is explicitly supplied.
+        let agentType = input["agent_type"]
+        guard (name == "UserPromptSubmit" || name == "Stop"),
+              agentType == nil || agentType is NSNull || agentType as? String == "main_agent",
+              input["turn_id"] == nil || input["turn_id"] is NSNull || identifier(input["turn_id"]) != nil else {
+            recordDoubao(.ignored)
+            return
+        }
+    } else {
+        // agent_type alone can also describe Claude's main --agent; agent_id identifies children.
+        guard !name.hasPrefix("Subagent"), input["agent_id"] == nil || input["agent_id"] is NSNull,
+              input["agent_transcript_path"] == nil || input["agent_transcript_path"] is NSNull else { return }
+    }
     let mapping = ["UserPromptSubmit": "running", "Stop": "completed", "PermissionRequest": "needsInput",
                    "Notification": "needsInput",
                    "Interrupt": "cancelled", "StopFailure": "failed", "SessionEnd": "cancelled", "PostToolUse": "running"]
@@ -179,6 +210,7 @@ private func hook(_ source: String) throws {
         let event = Event(id: UUID().uuidString, source: source, session_id: session,
                           turn_id: turn, state: nextState, timestamp: timestamp)
         try writeAtomically(event, to: inbox + "/" + event.id + ".json")
+        if source == "doubao" { recordDoubao(nextState == "running" ? .running : .completed) }
     }
 }
 
@@ -202,13 +234,22 @@ if arguments.first == "hook" {
     do {
         guard arguments.count == 2 else { throw BridgeError.invalidInput }
         try hook(arguments[1])
-    } catch { /* Deliberately do not echo input or paths into the Agent transcript. */ }
-    print("{}")
+    } catch {
+        // Never echo input or paths into the Agent transcript.
+        if arguments == ["hook", "doubao"] {
+            switch error {
+            case BridgeError.invalidInput, BridgeError.tooLarge: recordDoubao(.invalidInput)
+            default: recordDoubao(.bridgeError)
+            }
+        }
+    }
+    // Doubao's observer must leave stdout empty; keep the existing CLI contract.
+    if arguments != ["hook", "doubao"] { print("{}") }
     exit(0)
 } else if arguments.first == "emit" {
     do { try emit(Array(arguments.dropFirst())); print("{}") }
     catch { fputs("relayctl: invalid event or unavailable inbox\n", stderr); exit(1) }
 } else {
-    print("relayctl hook codex|claude\nrelayctl emit --source <name> --state running|completed|needsInput|failed|cancelled --session <id> --turn <id>")
+    print("relayctl hook codex|claude|doubao\nrelayctl emit --source <name> --state running|completed|needsInput|failed|cancelled --session <id> --turn <id>")
     exit(arguments.isEmpty || arguments.first == "--help" ? 0 : 1)
 }

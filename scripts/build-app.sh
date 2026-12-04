@@ -21,9 +21,17 @@ DEVELOPER_DIR="$RELAY_DEVELOPER_DIR" xcrun swiftc "${RELAY_FLAGS[@]}" Sources/re
 mkdir -p "$RELAY_OUTPUT/Contents/MacOS" "$RELAY_OUTPUT/Contents/Resources"
 cp "$RELAY_BUILD/MoyuRelay" "$RELAY_OUTPUT/Contents/MacOS/MoyuRelay"
 cp "$RELAY_BUILD/relayctl" "$RELAY_OUTPUT/Contents/MacOS/relayctl"
-cp docs/HOOKS.md "$RELAY_OUTPUT/Contents/Resources/HOOKS.md"
 cp Assets/AppIcon.icns "$RELAY_OUTPUT/Contents/Resources/AppIcon.icns"
 cp scripts/generate-hook-config.py "$RELAY_OUTPUT/Contents/Resources/generate-hook-config.py"
+python3 - "$RELAY_OUTPUT/Contents/Resources/Vibe-Fishing-Doubao-Hooks.zip" <<'PY'
+from pathlib import Path
+from zipfile import ZipFile, ZIP_DEFLATED
+import sys
+base = Path('integrations/doubao-work')
+with ZipFile(sys.argv[1], 'w', compression=ZIP_DEFLATED) as z:
+    for name in ('plugin.json', 'com.doubao/hooks/hooks.json', 'com.doubao/hooks/scripts/dispatch.py'):
+        z.write(base / name, name)
+PY
 cat > "$RELAY_OUTPUT/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -33,8 +41,8 @@ cat > "$RELAY_OUTPUT/Contents/Info.plist" <<'PLIST'
 <key>CFBundleDisplayName</key><string>Vibe Fishing</string>
 <key>CFBundleExecutable</key><string>MoyuRelay</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.9.66</string>
-<key>CFBundleVersion</key><string>85</string>
+<key>CFBundleShortVersionString</key><string>0.9.76</string>
+<key>CFBundleVersion</key><string>95</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>NSHighResolutionCapable</key><true/>

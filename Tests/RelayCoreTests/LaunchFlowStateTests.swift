@@ -2,6 +2,83 @@ import XCTest
 @testable import RelayCore
 
 final class LaunchFlowStateTests: XCTestCase {
+    func testLocalAgentRequiresMatchingSourceSessionAndTurn() {
+        XCTAssertEqual(LocalAgentSource.validate(" my-agent "), "my-agent")
+        XCTAssertEqual(LocalAgentSource.validate("codex"), "codex")
+        XCTAssertEqual(LocalAgentSource.validate("claude"), "claude")
+        for bad in ["", "doubao", "demo", "app:claude", "a; b", String(repeating: "z", count: 65)] {
+            XCTAssertNil(LocalAgentSource.validate(bad))
+        }
+        var binding = LocalAgentSource.Binding(source: "my-agent")
+        func event(_ source: String, _ session: String, _ turn: String, _ state: AgentState, _ time: Double) -> AgentEvent {
+            AgentEvent(id: "id-\(time)", source: source, sessionID: session, turnID: turn, state: state, timestamp: time)
+        }
+        binding.record(event("my-agent", "a", "1", .completed, 1))
+        XCTAssertFalse(binding.verifiedRound)
+        binding.record(event("my-agent", "a", "1", .running, 2))
+        XCTAssertTrue(binding.matches(source: "my-agent", sessionID: "a"))
+        binding.record(event("my-agent", "b", "2", .running, 3))
+        binding.record(event("my-agent", "a", "1", .completed, 4))
+        binding.record(event("other", "b", "2", .completed, 5))
+        binding.record(event("my-agent", "b", "3", .completed, 6))
+        XCTAssertFalse(binding.verifiedRound)
+        XCTAssertFalse(binding.matches(source: "my-agent", sessionID: "a"))
+        binding.record(event("my-agent", "b", "2", .completed, 7))
+        XCTAssertTrue(binding.verifiedRound)
+    }
+
+    func testPublicToolAliasesAndSignalIsolation() {
+        XCTAssertEqual(SupportedAITool.allCases.map(\.displayName), ["ChatGPT", "Claude 桌面版", "豆包工作"])
+        for id in ["com.openai.ChatGPT", "com.openai.chat", "com.openai.codex"] {
+            XCTAssertEqual(SupportedAITool(hostBundleID: id), .chatGPT)
+            XCTAssertTrue(SupportedAITool.chatGPT.acceptsPlayback(source: "app:" + id, selectedBundleID: id))
+            XCTAssertFalse(SupportedAITool.chatGPT.acceptsPlayback(source: "codex", selectedBundleID: id))
+        }
+        let claudeID = "com.anthropic.claudefordesktop"
+        XCTAssertEqual(SupportedAITool(hostBundleID: claudeID), .claudeDesktop)
+        XCTAssertNil(SupportedAITool(hostBundleID: "com.apple.Terminal"))
+        XCTAssertNil(SupportedAITool(hostBundleID: "com.googlecode.iterm2"))
+        XCTAssertTrue(SupportedAITool.claudeDesktop.acceptsPlayback(source: "app:" + claudeID, selectedBundleID: claudeID))
+        XCTAssertFalse(SupportedAITool.claudeDesktop.acceptsPlayback(source: "claude", selectedBundleID: claudeID))
+        for id in [DoubaoControls.workBundleID, DoubaoControls.desktopBundleID] {
+            XCTAssertEqual(SupportedAITool(hostBundleID: id), .doubaoWork)
+            XCTAssertTrue(SupportedAITool.doubaoWork.acceptsPlayback(source: "doubao", selectedBundleID: id))
+            XCTAssertFalse(SupportedAITool.doubaoWork.acceptsPlayback(source: "app:" + id, selectedBundleID: id))
+        }
+    }
+
+    func testDoubaoGateUsesSamePolicyWhetherAutoDetectedOrChosen() throws {
+        for id in [DoubaoControls.workBundleID, DoubaoControls.desktopBundleID] {
+            for decision in [LaunchClientDecision(runningBundleIDs: [id], chosenBundleID: nil),
+                             LaunchClientDecision(runningBundleIDs: [], chosenBundleID: id)] {
+                XCTAssertEqual(decision, .connect(id))
+                let tool = try XCTUnwrap(SupportedAITool(hostBundleID: id))
+                var flow = LaunchFlowState()
+                let command = try advance(&flow, to: .openAIClient)
+                XCTAssertTrue(tool.needsDoubaoSetup(userConfirmed: false, verifiedRound: false))
+                XCTAssertTrue(flow.block(command, reason: "Requires manual plug-in installation"))
+                XCTAssertEqual(flow.currentStep, .openAIClient)
+                XCTAssertFalse(flow.completedSteps.contains(.openAIClient))
+                XCTAssertFalse(tool.needsDoubaoSetup(userConfirmed: true, verifiedRound: false))
+                XCTAssertFalse(tool.needsDoubaoSetup(userConfirmed: false, verifiedRound: true))
+                let retry = try XCTUnwrap(flow.retry())
+                XCTAssertEqual(flow.succeed(retry)?.step, .openPhoneMirror)
+                XCTAssertFalse(flow.agentEventsVerified)
+            }
+        }
+        for tool in [SupportedAITool.chatGPT, .claudeDesktop] {
+            XCTAssertFalse(tool.needsDoubaoSetup(userConfirmed: false, verifiedRound: false))
+        }
+    }
+
+    func testAIClientChoiceCountsDistinctAppsAndHonorsAnExplicitPick() {
+        XCTAssertEqual(LaunchClientDecision(runningBundleIDs: [], chosenBundleID: nil), .chooseInstalled)
+        XCTAssertEqual(LaunchClientDecision(runningBundleIDs: ["a", "a"], chosenBundleID: nil), .connect("a"))
+        XCTAssertEqual(LaunchClientDecision(runningBundleIDs: ["a", "b", "a"], chosenBundleID: nil), .chooseRunning)
+        XCTAssertEqual(LaunchClientDecision(runningBundleIDs: ["a", "b"], chosenBundleID: "b"), .connect("b"))
+        XCTAssertEqual(LaunchClientDecision(runningBundleIDs: [], chosenBundleID: "b"), .connect("b"))
+    }
+
     func testRestartingListenerRequiresANewRealEvent() throws {
         var sut = LaunchFlowState()
         let listen = try advance(&sut, to: .startListening)

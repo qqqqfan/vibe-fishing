@@ -1,0 +1,11 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "vibe-fishing-lifecycle",
+  "version": "0.2.1",
+  "description": "在本机将豆包工作主 Agent 的轮次开始与结束转发给 Vibe Fishing，不保存聊天正文。",
+  "extensions": {
+    "com.doubao": {
+      "displayName": {"zh": "Vibe Fishing 状态接力", "en": "Vibe Fishing Lifecycle"}
+    }
+  }
+}

@@ -10,6 +10,26 @@ public enum LaunchStep: String, CaseIterable {
     case startListening
 }
 
+/// Startup counts applications, even when one app owns several windows.
+public enum LaunchClientDecision: Equatable {
+    case chooseInstalled
+    case chooseRunning
+    case connect(String)
+
+    public init(runningBundleIDs: [String], chosenBundleID: String?) {
+        if let chosenBundleID {
+            self = .connect(chosenBundleID)
+            return
+        }
+        let running = Set(runningBundleIDs)
+        if running.count == 1, let only = running.first {
+            self = .connect(only)
+        } else {
+            self = running.isEmpty ? .chooseInstalled : .chooseRunning
+        }
+    }
+}
+
 public enum LaunchFlowStatus: String {
     case idle, running, blocked, ready, cancelled
 }

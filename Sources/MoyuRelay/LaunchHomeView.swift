@@ -4,6 +4,7 @@ import RelayCore
 
 struct LaunchHomeView: View {
     @ObservedObject var store: RelayStore
+    @RelayViewState private var localSourceDraft = ""
 
     private var active: Bool {
         store.launch.flow.status != .idle && store.launch.flow.status != .cancelled
@@ -15,7 +16,10 @@ struct LaunchHomeView: View {
         !isLocal && (currentStep == .connectPlayback || currentStep == .startListening)
     }
     private var visibleSteps: [LaunchStep] {
-        store.launch.steps.filter { $0 != .startListening && (isLocal || $0 != .connectPlayback) }
+        store.launch.steps.filter {
+            $0 != .startListening && (isLocal || $0 != .connectPlayback)
+                && (store.localAgentSource == nil || $0 != .arrangeWindows)
+        }
     }
     private var visibleIndex: Int {
         currentStep.flatMap { visibleSteps.firstIndex(of: $0) } ?? max(0, visibleSteps.count - 1)
@@ -50,8 +54,8 @@ struct LaunchHomeView: View {
                                detail: "macOS 15 / iOS 18 及以上，同一 Apple 账户并开启双重认证；两台设备在附近，开启 Wi-Fi 和蓝牙，连接时将 iPhone 锁屏。")
                 Rectangle().fill(VFTheme.line).frame(height: 1).padding(.leading, 44)
                 requirementRow(symbol: "sparkles",
-                               title: "支持 ChatGPT、Claude、Cursor",
-                               detail: "可在设置中添加其他应用或接入命令行工具。")
+                               title: "支持 ChatGPT、Claude 桌面版、豆包工作",
+                               detail: "只有豆包工作需要手动添加插件，连接时会引导你操作。")
             }.padding(.horizontal, 14).vfCardSurface(cornerRadius: 16).padding(.top, 22)
             Button { store.launch.startOrRetry() } label: {
                 HStack {
@@ -62,11 +66,9 @@ struct LaunchHomeView: View {
                 }
             }.buttonStyle(VFPrimaryButtonStyle()).padding(.top, 18)
                 .accessibilityLabel("开始连接 Vibe Fishing")
-            DisclosureGroup {
-                RelayUsageInstructions(mirror: store.mirror).padding(.top, 10)
-            } label: {
-                Text("工作方式").font(.system(size: 11)).foregroundStyle(VFTheme.muted)
-            }.padding(.top, 20)
+            Button("其他 Agent · 本地事件接入") { store.launch.startLocalAgentSetup() }
+                .buttonStyle(VFQuietButtonStyle()).padding(.top, 9)
+            RelayUsageInstructions(mirror: store.mirror).padding(.top, 16)
         }
     }
 
@@ -118,12 +120,23 @@ struct LaunchHomeView: View {
                 Text(stepDescription).font(.system(size: 13)).lineSpacing(4)
                     .foregroundStyle(VFTheme.muted).fixedSize(horizontal: false, vertical: true)
             }
+            if store.launch.flow.completedSteps.contains(.openAIClient),
+               let name = store.launch.connectedClientName {
+                Label("当前 AI 工具 · \(name)", systemImage: "checkmark.circle")
+                    .font(.system(size: 12)).foregroundStyle(VFTheme.accent)
+            }
             if !automaticSetup { stepContent }
             if store.launch.isBusy {
                 HStack(spacing: 9) {
                     ProgressView().controlSize(.small)
                     Text("正在检查，请稍候…").font(.system(size: 12)).foregroundStyle(VFTheme.muted)
                 }.frame(maxWidth: .infinity).padding(.vertical, 13)
+            } else if currentStep == .openAIClient {
+                if store.launch.pendingDoubaoClient == nil {
+                    Button("重新检查已打开的工具") { store.launch.advanceCurrentStep() }
+                        .buttonStyle(.plain).foregroundStyle(VFTheme.accent)
+                        .frame(maxWidth: .infinity)
+                }
             } else {
                 Button { store.launch.advanceCurrentStep() } label: {
                     HStack {
@@ -167,7 +180,7 @@ struct LaunchHomeView: View {
     private func stepShortLabel(_ step: LaunchStep) -> String {
         switch step {
         case .grantPermissions: return "macOS 授权"
-        case .openAIClient: return "打开 AI 工具"
+        case .openAIClient: return "AI 工具"
         case .openPhoneMirror: return "iPhone 镜像"
         case .openPreferredPhoneApp: return "打开短视频"
         case .arrangeWindows: return "整理窗口"
@@ -179,7 +192,10 @@ struct LaunchHomeView: View {
         if automaticSetup { return store.launch.isBusy ? "连接即将就绪" : "继续完成连接" }
         switch currentStep {
         case .grantPermissions: return "允许接力控制"
-        case .openAIClient: return "打开你的 AI 应用"
+        case .openAIClient:
+            if store.launch.pendingDoubaoClient != nil { return "连接豆包工作" }
+            if store.launch.isBusy { return "连接 AI 工具" }
+            return store.launch.runningClients.count > 1 ? "选择首选 AI 工具" : "打开 AI 工具"
         case .openPhoneMirror: return "连接 iPhone 镜像"
         case .openPreferredPhoneApp: return "打开想看的视频"
         case .arrangeWindows: return "让两个窗口并排"
@@ -193,7 +209,7 @@ struct LaunchHomeView: View {
             if !LaunchCoordinator.meetsSystemRequirements { return store.launch.detail }
             return "在系统设置中开启所需权限，返回后会自动检查。"
         case .openAIClient:
-            return "选择要使用的 AI 应用。已打开的会唤起窗口，未打开的会直接启动。"
+            return store.launch.detail
         case .openPhoneMirror:
             return store.launch.isBusy ? "正在打开 iPhone 镜像。将 iPhone 锁屏，并放在 Mac 附近。" : store.launch.detail
         case .openPreferredPhoneApp:
@@ -212,7 +228,6 @@ struct LaunchHomeView: View {
         case .grantPermissions:
             if store.permissions.accessibilityGranted { return "继续" }
             return store.permissions.accessibilitySettingsOpened ? "重新检查权限" : "打开系统设置"
-        case .openAIClient: return "重新检查"
         case .openPhoneMirror: return "我已连接镜像"
         case .openPreferredPhoneApp: return "已进入视频页，开始接力"
         case .arrangeWindows: return "重新排列"
@@ -258,38 +273,37 @@ struct LaunchHomeView: View {
             }
         }
         if currentStep == .openAIClient && store.launch.flow.status == .blocked {
-            VStack(spacing: 8) {
-                let clients = store.launch.installableClients
-                if clients.isEmpty {
-                    Text("未找到已安装的 AI 应用。可添加其他应用。")
-                        .font(.system(size: 12)).foregroundStyle(VFTheme.muted)
+            if store.launch.pendingDoubaoClient != nil {
+                DoubaoHookSetupView(store: store, onboarding: true).padding(14).vfCardSurface(cornerRadius: 14)
+                Button("打开豆包工作") { store.launch.openPendingDoubao() }
+                    .buttonStyle(VFSmallButtonStyle())
+                Button("我已添加，继续") { store.launch.confirmDoubaoPlugin() }
+                    .buttonStyle(VFPrimaryButtonStyle())
+                Button("改选其他工具") { store.launch.chooseAnotherClient() }
+                    .buttonStyle(VFQuietButtonStyle())
+            } else {
+                VStack(spacing: 8) {
+                    if store.launch.clientOptions.isEmpty {
+                        Text("未找到可连接的工具。请先打开 ChatGPT 桌面版、Claude 桌面版 或豆包工作。")
+                            .font(.system(size: 12)).foregroundStyle(VFTheme.muted)
+                    }
+                    ForEach(store.launch.clientOptions) { client in
+                        Button { store.launch.chooseClient(client) } label: {
+                            HStack(spacing: 12) {
+                                Image(nsImage: NSWorkspace.shared.icon(forFile: client.url.path))
+                                    .resizable().frame(width: 30, height: 30)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(client.name).font(.system(size: 13, weight: .semibold))
+                                    Text(DoubaoControls.supports(client.bundleID) ? "首次使用需手动添加插件" : "无需安装插件")
+                                        .font(.system(size: 11)).foregroundStyle(VFTheme.muted)
+                                }
+                                Spacer()
+                                Image(systemName: "arrow.right").font(.system(size: 12)).foregroundStyle(VFTheme.accent)
+                            }.padding(13).vfCardSurface(cornerRadius: 13)
+                        }.buttonStyle(.plain)
+                    }
                 }
-                ForEach(clients, id: \.bundleID) { client in
-                    let opening = store.launch.openingClientID == client.bundleID
-                    Button { store.launch.chooseClient(bundleID: client.bundleID) } label: {
-                        HStack(spacing: 12) {
-                            Image(nsImage: NSWorkspace.shared.icon(forFile: client.url.path))
-                                .resizable().frame(width: 30, height: 30)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(client.name).font(.system(size: 13, weight: .semibold))
-                                Text(opening ? "正在打开窗口…" : client.running ? "已运行 · 点击唤起窗口" : "未运行 · 点击打开")
-                                    .font(.system(size: 11)).foregroundStyle(VFTheme.muted)
-                            }
-                            Spacer()
-                            if opening {
-                                ProgressView().controlSize(.small)
-                            } else {
-                                Image(systemName: "arrow.right")
-                                    .font(.system(size: 12)).foregroundStyle(VFTheme.accent)
-                            }
-                        }.padding(13).vfCardSurface(cornerRadius: 13)
-                    }.buttonStyle(.plain)
-                        .disabled(store.launch.openingClientID != nil)
-                }
-                HStack {
-                    Button("添加其他应用…") { store.addCustomClient() }
-                    Spacer()
-                }.font(.system(size: 12)).buttonStyle(.plain).foregroundStyle(VFTheme.accent).padding(.top, 5)
+                localAgentSetup
             }
         }
         if currentStep == .openPhoneMirror {
@@ -359,12 +373,44 @@ struct LaunchHomeView: View {
         }
     }
 
+    private var localAgentSetup: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Label("其他 Agent · 本地事件接入", systemImage: "point.3.connected.trianglepath.dotted")
+                .font(.system(size: 13, weight: .semibold))
+            Text("仅适用于能通过受支持的接口，在本机转发「提交消息」和「任务结束」事件的 Agent。Vibe Fishing 不会自动探测其他 Agent。")
+                .fixedSize(horizontal: false, vertical: true)
+            TextField("事件来源，例如 my-agent", text: $localSourceDraft)
+                .textFieldStyle(.roundedBorder)
+                .onAppear { if localSourceDraft.isEmpty { localSourceDraft = store.lastLocalAgentSource } }
+            if let source = LocalAgentSource.validate(localSourceDraft) {
+                Text("Agent 的提交与结束回调分别调用下列命令。将会话 ID、轮次 ID 换成宿主提供的值；同一轮保持一致。")
+                    .fixedSize(horizontal: false, vertical: true)
+                let bridge = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/relayctl").path
+                    .replacingOccurrences(of: "'", with: "'\\''")
+                let prefix = "'\(bridge)' emit --source \(source) --session '会话ID' --turn '轮次ID' --state "
+                Text(prefix + "running\n\n" + prefix + "completed")
+                    .font(.system(size: 10, design: .monospaced)).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text("已配置旧版 Codex CLI 或 Claude Code Hook？填入对应来源 codex 或 claude，可沿用现有配置。")
+                .fixedSize(horizontal: false, vertical: true)
+            Button("继续连接镜像") { store.launch.chooseLocalAgent(localSourceDraft) }
+                .buttonStyle(VFSmallButtonStyle()).disabled(LocalAgentSource.validate(localSourceDraft) == nil)
+        }.font(.system(size: 12)).foregroundStyle(VFTheme.muted)
+            .frame(maxWidth: .infinity, alignment: .leading).padding(14).vfCardSurface(cornerRadius: 14)
+    }
+
     private var dashboard: some View {
         VStack(alignment: .leading, spacing: 22) {
             HStack {
-                VFStatusPill(text: "已连接", active: true)
+                let pendingDoubao = store.selectedDoubao && !store.doubaoHookVerification.verifiedRound
+                let pendingLocal = store.localAgentSource != nil && !store.localAgentVerified
+                VFStatusPill(text: pendingDoubao ? "待验证豆包事件" : pendingLocal ? "待验证本地事件" : "已连接", active: !pendingDoubao && !pendingLocal)
                 Spacer()
-                Text("自动接力已开启").font(.system(size: 11)).foregroundStyle(VFTheme.muted)
+                Text(pendingDoubao || pendingLocal ? "已开始监听" : "自动接力已开启").font(.system(size: 11)).foregroundStyle(VFTheme.muted)
+            }
+            if store.selectedDoubao {
+                DoubaoHookSetupView(store: store).padding(14).vfCardSurface(cornerRadius: 14)
             }
             HStack(alignment: .center, spacing: 14) {
                 VStack(alignment: .leading, spacing: 8) {
@@ -376,7 +422,7 @@ struct LaunchHomeView: View {
                 Spacer(minLength: 0)
             }
             VStack(spacing: 0) {
-                statusRow(symbol: "macwindow", name: store.selectedWindow?.appName ?? "AI 应用",
+                statusRow(symbol: "macwindow", name: store.selectedWindow.map { RelayStore.displayName(for: $0) } ?? "AI 工具",
                           value: store.state == .idle ? "待命" : store.state.displayName,
                           active: store.state == .running)
                 Rectangle().fill(VFTheme.line).frame(height: 1).padding(.leading, 52)
@@ -428,7 +474,10 @@ struct LaunchHomeView: View {
         }
     }
     private var dashboardDescription: String {
-        if store.state == .idle { return "AI 开始思考时视频自动播放。" }
+        if store.selectedDoubao && !store.doubaoHookVerification.receivedStart {
+            return "豆包工作发来开始事件后，才会请求复播。"
+        }
+        if store.state == .idle { return "AI 开始处理任务时，视频会自动播放。" }
         switch store.state {
         case .running: return "任务进行中，视频会自动续播。"
         case .completed: return "本轮任务已完成，可以回到 AI 应用。"
