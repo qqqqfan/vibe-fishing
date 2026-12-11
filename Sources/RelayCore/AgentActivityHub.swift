@@ -195,6 +195,7 @@ public struct GenerationDetector {
     private var stopLastSeen: TimeInterval?
     private var approvalLastSeen: TimeInterval?
     private var approvalSince: TimeInterval?
+    private var lastObservation: TimeInterval?
 
     /// Chromium clients re-render the composer between tool calls and
     /// can hide the stop button for ~2 s mid-turn; 1.2 s produced false
@@ -206,7 +207,10 @@ public struct GenerationDetector {
 
     /// Returns a state only when it changed.
     public mutating func observe(_ observation: Observation, at time: TimeInterval) -> AgentState? {
-        guard observation.readable else { return nil }
+        guard time.isFinite, lastObservation.map({ time > $0 }) ?? true else { return nil }
+        if let lastObservation, time - lastObservation > 1.5 { approvalSince = nil }
+        lastObservation = time
+        guard observation.readable else { approvalSince = nil; return nil }
         let active = state == .running || state == .needsInput
         if observation.approvalVisible, active {
             approvalLastSeen = time

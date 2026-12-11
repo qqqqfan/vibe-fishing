@@ -32,6 +32,8 @@ final class AgentAppMonitor: @unchecked Sendable {
     // Queue-confined state.
     private var scanning = false
     private var detectors: [String: GenerationDetector] = [:]
+    private var desktopGates: [String: DesktopEvidenceGate] = [:]
+    @MainActor private var generation: UInt64 = 0
     private var geminiGates: [String: GeminiReadyGate] = [:]
     private var lastSeen: [String: TimeInterval] = [:]
     private var windowBundles: [String: String] = [:]
@@ -59,10 +61,12 @@ final class AgentAppMonitor: @unchecked Sendable {
     @MainActor
     func start() {
         guard timer == nil else { return }
+        generation &+= 1
+        let session = generation
         let source = DispatchSource.makeTimerSource(queue: .main)
         source.schedule(deadline: .now() + 0.1, repeating: 0.5, leeway: .milliseconds(80))
         source.setEventHandler { [weak self] in
-            guard let self else { return }
+            guard let self, self.generation == session else { return }
             // Collected on the main thread; the scan itself runs on the queue.
             guard !self.scanPending else { return }
             let targets = NSWorkspace.shared.runningApplications.compactMap { app -> Target? in
@@ -72,7 +76,7 @@ final class AgentAppMonitor: @unchecked Sendable {
             }
             self.scanPending = true
             self.queue.async {
-                self.scan(targets)
+                self.scan(targets, session: session)
                 DispatchQueue.main.async { self.scanPending = false }
             }
         }
@@ -82,12 +86,15 @@ final class AgentAppMonitor: @unchecked Sendable {
 
     @MainActor
     func stop() {
+        generation &+= 1 // invalidate callbacks already queued on main
         timer?.cancel()
         timer = nil
         queue.async {
             self.detectors.removeAll()
+            self.desktopGates.removeAll()
             self.geminiGates.removeAll()
             self.lastSeen.removeAll()
+            self.windowBundles.removeAll()
             self.webAreas.removeAll()
             self.calibrationLabels.removeAll()
         }
@@ -95,7 +102,7 @@ final class AgentAppMonitor: @unchecked Sendable {
 
     // MARK: - Queue
 
-    private func scan(_ targets: [Target]) {
+    private func scan(_ targets: [Target], session: UInt64) {
         guard !scanning else { return }
         scanning = true
         defer { scanning = false }
@@ -148,14 +155,19 @@ final class AgentAppMonitor: @unchecked Sendable {
                     log("stats \(target.bundleID) \(key) method=\(result.method) nodes=\(result.nodes) buttons=\(result.buttons) ms=\(Int(result.ms)) readable=\(result.observation.readable)")
                 }
                 var detector = detectors[key] ?? GenerationDetector()
-                let change = detector.observe(result.observation, at: now)
+                let sampleTime = ProcessInfo.processInfo.systemUptime
+                var observation = result.observation
+                if target.bundleID.caseInsensitiveCompare("com.google.GeminiMacOS") != .orderedSame {
+                    observation = desktopGates[key, default: DesktopEvidenceGate()].sample(observation, time: sampleTime)
+                }
+                let change = detector.observe(observation, at: sampleTime)
                 detectors[key] = detector
                 if let change {
                     let event = AgentEvent(id: UUID().uuidString, source: Self.sourcePrefix + target.bundleID,
                                            sessionID: key, turnID: detector.turnID, state: change,
                                            timestamp: Date().timeIntervalSince1970)
                     log("turn \(target.bundleID) \(key) -> \(change.rawValue)")
-                    DispatchQueue.main.async { self.onEvent?(event) }
+                    DispatchQueue.main.async { if self.generation == session { self.onEvent?(event) } }
                 }
             }
         }
@@ -164,11 +176,12 @@ final class AgentAppMonitor: @unchecked Sendable {
             let bundle = windowBundles.removeValue(forKey: key)
             lastSeen[key] = nil
             detectors[key] = nil
+            desktopGates[key] = nil
             geminiGates[key] = nil
             webAreas[key] = nil
             calibrationLabels[key] = nil
             if let bundle {
-                DispatchQueue.main.async { self.onWindowGone?(Self.sourcePrefix + bundle, key) }
+                DispatchQueue.main.async { if self.generation == session { self.onWindowGone?(Self.sourcePrefix + bundle, key) } }
             }
         }
         let alive = Set(targets.map(\.pid))
@@ -176,7 +189,7 @@ final class AgentAppMonitor: @unchecked Sendable {
         prepareAttempts = prepareAttempts.filter { alive.contains($0.key) }
         let status = targets.isEmpty ? "未检测到 AI 应用"
             : "已检测到 \(Set(targets.map(\.name)).sorted().joined(separator: "、"))"
-        DispatchQueue.main.async { self.onStatus?(status) }
+        DispatchQueue.main.async { if self.generation == session { self.onStatus?(status) } }
     }
 
     private struct ScanResult {
@@ -262,7 +275,7 @@ final class AgentAppMonitor: @unchecked Sendable {
 
     /// Chromium answers this in one call instead of thousands of tree hops.
     private func searchButtons(in area: AXUIElement) -> [(String, Bool)]? {
-        matchingButtons(in: area)?.flatMap(Self.buttonLabels)
+        matchingButtons(in: area, requireComplete: true)?.flatMap(Self.buttonLabels)
     }
 
     private func matchingButtons(in area: AXUIElement, requireComplete: Bool = false, visibleOnly: Bool = false) -> [AXUIElement]? {

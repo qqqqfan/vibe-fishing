@@ -158,9 +158,12 @@ final class RelayStore: ObservableObject {
         }
         agentMonitor.onWindowGone = { [weak self] source, session in
             MainActor.assumeIsolated {
-                self?.verifiedDesktopWindows.remove(session)
-                self?.hub.remove(source: source, sessionID: session)
-                self?.syncMirrorExpectation()
+                guard let self else { return }
+                let wasRunning = self.focusedAgentRunning
+                self.verifiedDesktopWindows.remove(session)
+                self.hub.remove(source: source, sessionID: session)
+                if wasRunning != self.focusedAgentRunning { self.reconcilePlayback() }
+                else { self.syncMirrorExpectation() }
             }
         }
         agentMonitor.onStatus = { [weak self] status in
@@ -222,6 +225,7 @@ final class RelayStore: ObservableObject {
         windows = probe.windows(bundleIDs: Array(agentMonitor.profiles.keys))
         if windows.contains(where: { $0.id == currentID }) { selectedWindowID = currentID }
         else { selectedWindowID = windows.count == 1 ? windows[0].id : "" }
+        if currentID != selectedWindowID, localAgentSource == nil { reconcilePlayback() }
     }
 
     func requestAccessibility() {
@@ -375,7 +379,7 @@ final class RelayStore: ObservableObject {
         // Reminders still come from every app; play/pause only from the agent
         // the user is looking at.
         apply(actions.filter { if case .requestAttention = $0 { return true }; return false })
-        reconcilePlayback()
+        if countsForPlayback(event.source, sessionID: event.sessionID) { reconcilePlayback() }
     }
 
     /// Video follows the integration corresponding to the selected window.
@@ -511,12 +515,19 @@ final class RelayStore: ObservableObject {
     /// When the user focuses another connected AI app, follow silently:
     /// update the anchor without moving any windows.
     private func autoSwitchFocus(to app: NSRunningApplication) {
-        guard selectedWindow?.pid != app.processIdentifier,
-              let window = windows.first(where: { $0.pid == app.processIdentifier }),
-              window.id != selectedWindowID else { return }
-        let previousBundle = selectedWindow?.bundleID
+        guard localAgentSource == nil else { return }
+        let candidates = windows.filter { $0.pid == app.processIdentifier }
+        guard !candidates.isEmpty else { return }
+        var raw: CFTypeRef?
+        let appAX = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(appAX, 0.1)
+        let status = AXUIElementCopyAttributeValue(appAX, kAXFocusedWindowAttribute as CFString, &raw)
+        let focused = status == .success ? raw : nil
+        // With several windows, ordering is not evidence of focus.
+        guard let window = candidates.first(where: { w in focused.map { CFEqual($0, w.element) } == true })
+                ?? (candidates.count == 1 ? candidates[0] : nil), window.id != selectedWindowID else { return }
         selectedWindowID = window.id
-        if window.bundleID != previousBundle { reconcilePlayback() }
+        reconcilePlayback()
     }
 
     /// Lets the mirror tell a finished video apart from a pause it asked for.
@@ -585,6 +596,7 @@ final class RelayStore: ObservableObject {
         if launch.isStarted, now - lastWindowsRefresh > 5 {
             lastWindowsRefresh = now
             refreshWindows()
+            if let front = NSWorkspace.shared.frontmostApplication { autoSwitchFocus(to: front) }
         }
         if now - lastPermissionCheck > 2 {
             permissions.refresh()
@@ -597,8 +609,10 @@ final class RelayStore: ObservableObject {
             lastPermissionCheck = now
         }
         if listening {
+            let wasRunning = focusedAgentRunning
             hub.tick(now: now)
-            syncMirrorExpectation()
+            if wasRunning != focusedAgentRunning { reconcilePlayback() }
+            else { syncMirrorExpectation() }
         }
         onTickCompanion?()
     }

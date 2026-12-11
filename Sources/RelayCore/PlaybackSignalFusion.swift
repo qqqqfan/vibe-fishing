@@ -63,7 +63,7 @@ public struct PlaybackSignalFusion {
 
     private let configuration: Configuration
     private var audioRunStart: TimeInterval?
-    private var lastAudioAt: TimeInterval?
+    private var silenceSince: TimeInterval?
     private var streamIdleSince: TimeInterval?
     private var streamVideoSince: TimeInterval?
     private var lastTime: TimeInterval?
@@ -76,7 +76,11 @@ public struct PlaybackSignalFusion {
     @discardableResult
     public mutating func ingest(_ sample: PlaybackSignalSample) -> Bool {
         guard sample.time.isFinite else { return false }
-        if let lastTime, sample.time < lastTime { return false }
+        if let lastTime {
+            guard sample.time > lastTime else { return false }
+            // A timer stall isn't a continuous run of audio or motion.
+            if sample.time - lastTime > 0.5 { reset() }
+        }
         lastTime = sample.time
         updateAudio(sample)
         updateStream(sample)
@@ -105,12 +109,17 @@ public struct PlaybackSignalFusion {
     }
 
     private mutating func updateAudio(_ sample: PlaybackSignalSample) {
-        guard let level = sample.audioLevelDB, level.isFinite, level >= configuration.audioActiveDB else {
+        guard let level = sample.audioLevelDB, level.isFinite else {
+            audioRunStart = nil; silenceSince = nil
+            return
+        }
+        guard level >= configuration.audioActiveDB else {
             audioRunStart = nil
+            if silenceSince == nil { silenceSince = sample.time }
             return
         }
         audioProven = true
-        lastAudioAt = sample.time
+        silenceSince = nil
         if audioRunStart == nil { audioRunStart = sample.time }
     }
 
@@ -140,14 +149,14 @@ public struct PlaybackSignalFusion {
         if held(audioRunStart, configuration.audioAttack) { return (.playing, true, .sound) }
         // Inside an audio run shorter than the attack, nothing is decided yet.
         if audioRunStart != nil { return nil }
-        let audioUsable = sample.audioLevelDB != nil && (audioProven || audioTrusted)
+        let audioUsable = sample.audioLevelDB?.isFinite == true && (audioProven || audioTrusted)
         let streamUsable = smoothedLoad != nil
         if audioUsable {
             // Once real sound has been heard, sound decides. The stream load is
             // only a confidence hint: on 2026-11-05 a paused Douyin page kept it
             // at 100-370 ms/s (UI animation), which read as "silent video" and
             // blocked every resume click.
-            let silentFor = lastAudioAt.map { now - $0 } ?? .infinity
+            let silentFor = silenceSince.map { now - $0 } ?? 0
             guard silentFor >= configuration.silenceHold else { return nil }
             if streamUsable, held(streamIdleSince, configuration.streamIdleHold) { return (.paused, true, .silentAndStill) }
             return silentFor >= configuration.audioOnlySilence ? (.paused, false, .silenceOnly) : nil

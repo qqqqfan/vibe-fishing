@@ -41,6 +41,15 @@ final class MirrorController: ObservableObject {
     enum KnownState: String { case unknown = "读取中", playing = "播放中", paused = "已暂停" }
     private enum PlaybackTrigger: String { case automatic, manualShortcut }
     private var activeTrigger: PlaybackTrigger?
+    private var traceRequestID: String?
+    private var traceStartedAt: TimeInterval?
+
+    private func closeRequestTrace(_ outcome: String) {
+        guard traceRequestID != nil else { return }
+        let elapsed = ProcessInfo.processInfo.systemUptime - (traceStartedAt ?? ProcessInfo.processInfo.systemUptime)
+        trace(outcome, details: ["elapsedMs": String(Int(max(0, elapsed) * 1000))])
+        traceRequestID = nil; traceStartedAt = nil
+    }
     private var deferredPlayback: (target: KnownState, trigger: PlaybackTrigger)?
     @Published var window: ClientWindow? {
         didSet {
@@ -327,7 +336,7 @@ final class MirrorController: ObservableObject {
         }
         checkForStall()
         guard isInspecting || toggle.hasActiveRequest else { return }
-        let now = Date().timeIntervalSince1970
+        let now = ProcessInfo.processInfo.systemUptime
         if (controlEnabled || isInspecting), !AccessibilityProbe.isTrusted {
             controlEnabled = false
             invalidateControl(reason: "辅助功能授权失效，自动控制已停止")
@@ -503,7 +512,9 @@ final class MirrorController: ObservableObject {
         if toggle.hasActiveRequest && toggle.desiredState == target { return false }
         invalidateControl(reason: "切换中")
         activeTrigger = trigger
-        _ = toggle.request(target, now: Date().timeIntervalSince1970)
+        traceRequestID = UUID().uuidString
+        traceStartedAt = ProcessInfo.processInfo.systemUptime
+        _ = toggle.request(target, now: ProcessInfo.processInfo.systemUptime)
         syncState()
         trace("request_\(target.rawValue)", details: sensor.summary)
         let token = generation
@@ -530,7 +541,7 @@ final class MirrorController: ObservableObject {
             guard isCurrent(token, window: window), controlEnabled else { return }
             if attempt > 0 {
                 toggle.invalidate()
-                _ = toggle.request(target, now: Date().timeIntervalSince1970)
+                _ = toggle.request(target, now: ProcessInfo.processInfo.systemUptime)
                 syncState()
             }
             let decisionEpoch = toggle.epoch
@@ -538,7 +549,7 @@ final class MirrorController: ObservableObject {
             guard isCurrent(token, window: window), controlEnabled else { return }
             let observed: MirrorPlaybackState = before.settling ? .unknown : before.state
             record(before, phase: "before", receivedAt: receivedAt)
-            let command = toggle.observe(observed, epoch: decisionEpoch, now: Date().timeIntervalSince1970)
+            let command = toggle.observe(observed, epoch: decisionEpoch, now: ProcessInfo.processInfo.systemUptime)
             syncState()
             guard let command else {
                 let matched = toggle.evidence == .observed && toggle.state == target
@@ -556,6 +567,8 @@ final class MirrorController: ObservableObject {
                 }
             }
             guard isCurrent(token, window: window), controlEnabled else { return }
+            // Focus acquisition and waiting for the keyboard can outlive the
+            // deciding sample. Never toggle if its premise has disappeared.
             guard let clickedAt = await click(command, window: window, normalized: normalized, token: token) else { return }
             trace("clicked", details: ["attempt": String(attempt),
                                        "latencyMs": String(format: "%.0f", (clickedAt - receivedAt) * 1000)])
@@ -566,7 +579,7 @@ final class MirrorController: ObservableObject {
             let confirmed = after.state == target && !after.settling && after.changedAt >= clickedAt
             if confirmed {
                 if target == .playing { silentResumes = 0 }
-                _ = toggle.observe(target, epoch: verificationEpoch, now: Date().timeIntervalSince1970)
+                _ = toggle.observe(target, epoch: verificationEpoch, now: ProcessInfo.processInfo.systemUptime)
                 syncState()
                 trace("target_observed")
                 finish(token, message: "")
@@ -574,6 +587,7 @@ final class MirrorController: ObservableObject {
                 return
             }
             let clickHadNoEffect = !after.settling && after.strong && after.state == command.from
+                && after.changedAt < clickedAt // no confirmed change and reversal during this click
             guard attempt == 0, clickHadNoEffect, !manualInputDuringRequest else {
                 noteFailedResume(target)
                 trace("verification_inconclusive", details: sensor.summary)
@@ -657,7 +671,12 @@ final class MirrorController: ObservableObject {
             invalidateControl(reason: "无法创建独立鼠标事件，本次没有点击")
             return false
         }
-        let now = Date().timeIntervalSince1970
+        let fresh = sensor.freshReading(after: -.infinity)
+        guard !fresh.settling, fresh.state == command.from else {
+            invalidateControl(reason: "点击前播放状态已变化或信号中断，未点击")
+            return false
+        }
+        let now = ProcessInfo.processInfo.systemUptime
         guard toggle.canPost(command, now: now) else {
             invalidateControl(reason: "本次操作已失效，没有点击")
             return false
@@ -692,6 +711,7 @@ final class MirrorController: ObservableObject {
     private func cleanupWorkflow(_ token: UInt64) {
         guard generation == token else { return }
         if isInspecting {
+            closeRequestTrace("request_unconfirmed")
             toggle.invalidate()
             syncState()
             message = "未确认切换结果"
@@ -703,6 +723,7 @@ final class MirrorController: ObservableObject {
 
     private func finish(_ token: UInt64, message: String) {
         guard generation == token else { return }
+        closeRequestTrace(message.isEmpty ? "request_verified" : "request_unconfirmed")
         isInspecting = false
         interactionTask = nil
         self.message = message
@@ -735,6 +756,8 @@ final class MirrorController: ObservableObject {
     }
 
     private func invalidateControl(reason: String) {
+        if toggle.isSettling { closeRequestTrace("request_interrupted_after_click") }
+        else { closeRequestTrace("request_interrupted_before_click") }
         generation &+= 1
         interactionTask?.cancel()
         interactionTask = nil
@@ -870,6 +893,7 @@ final class MirrorController: ObservableObject {
             "state": toggle.state.rawValue, "evidence": toggle.evidence.rawValue,
             "desired": toggle.desiredState?.rawValue ?? "none"]
         if let activeTrigger { entry["trigger"] = activeTrigger.rawValue }
+        if let traceRequestID { entry["request_id"] = traceRequestID }
         for (key, value) in details { entry["observation_\(key)"] = value }
         operationTrace.append(entry)
         operationTrace = Array(operationTrace.suffix(40))

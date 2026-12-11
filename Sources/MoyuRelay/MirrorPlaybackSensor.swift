@@ -174,6 +174,13 @@ final class MirrorPlaybackSensor {
     private var lastStreamLookup: TimeInterval = 0
     private var lastStreamCPU: UInt64?
     private var lastStreamTime: TimeInterval = 0
+    private var latestSampleAt: TimeInterval?
+    /// Old stable states must not authorize a new click if the timer stalled.
+    func freshReading(after minimum: TimeInterval) -> Reading {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let t = latestSampleAt, t > minimum, now >= t, now - t <= 0.4 else { return Reading() }
+        return reading
+    }
     private var latestLevel: Double?
     private var latestLoad: Double?
     private var timebaseScale = 1.0
@@ -216,6 +223,7 @@ final class MirrorPlaybackSensor {
         pid = nil
         fusion.reset()
         reading = fusion.reading
+        latestSampleAt = nil
         latestLevel = nil
         latestLoad = nil
         lastStreamCPU = nil
@@ -227,22 +235,25 @@ final class MirrorPlaybackSensor {
     /// Returns once the signals agree on a state, or the latest reading at the
     /// deadline. A cancelled wait returns immediately and is never acted on.
     func settled(timeout: TimeInterval) async -> Reading {
-        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        let start = ProcessInfo.processInfo.systemUptime
+        let deadline = start + timeout
         while !Task.isCancelled, ProcessInfo.processInfo.systemUptime < deadline {
-            if reading.state != .unknown, !reading.settling { return reading }
+            let fresh = freshReading(after: start)
+            if fresh.state != .unknown, !fresh.settling { return fresh }
             try? await Task.sleep(nanoseconds: 40_000_000)
         }
-        return reading
+        return freshReading(after: start)
     }
 
     /// Waits for `target` based on evidence newer than `after`.
     func wait(for target: MirrorPlaybackState, after: TimeInterval, timeout: TimeInterval) async -> Reading {
         let deadline = ProcessInfo.processInfo.systemUptime + timeout
         while !Task.isCancelled, ProcessInfo.processInfo.systemUptime < deadline {
-            if reading.state == target, !reading.settling, reading.changedAt >= after { return reading }
+            let fresh = freshReading(after: after)
+            if fresh.state == target, !fresh.settling, fresh.changedAt >= after { return fresh }
             try? await Task.sleep(nanoseconds: 40_000_000)
         }
-        return reading
+        return freshReading(after: after)
     }
 
     var summary: [String: String] {
@@ -257,6 +268,7 @@ final class MirrorPlaybackSensor {
         let now = ProcessInfo.processInfo.systemUptime
         let level = meter.drainLevelDB()
         if level != nil { lastAudioCallback = now }
+        latestSampleAt = now
         latestLevel = level
         latestLoad = readStreamLoad(now)
         maintainTap(now)

@@ -44,7 +44,7 @@ public struct DesktopProfile: Equatable {
 
     public func accepts(source: String, session: String, selectedWindow: String) -> Bool {
         if adapter == .doubaoEvents { return source == "doubao" }
-        return source == "app:" + bundleID && (!needsEvidence || session == selectedWindow)
+        return !selectedWindow.isEmpty && source == "app:" + bundleID && session == selectedWindow
     }
 }
 
