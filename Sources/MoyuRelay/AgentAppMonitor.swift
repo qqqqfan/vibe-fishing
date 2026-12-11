@@ -9,22 +9,16 @@ import RelayCore
 /// All Accessibility IPC runs on a background queue so a slow client cannot
 /// stall the interface or the playback sensor.
 final class AgentAppMonitor: @unchecked Sendable {
-    struct Client: Equatable {
-        let bundleID: String
-        let name: String
-    }
-
     struct Target: Equatable {
         let pid: pid_t
-        let bundleID: String
-        let name: String
+        let profile: DesktopProfile
+        var bundleID: String { profile.bundleID }
+        var name: String { profile.name }
     }
 
-    static let standardClients: [Client] = [SupportedAITool.chatGPT, .claudeDesktop].flatMap { tool in
-        tool.hostBundleIDs.map { Client(bundleID: $0, name: tool.displayName) }
-    }
-
-    private var clients: [Client] { Self.standardClients }
+    // Refreshed alongside the picker/window inventory; no second allowlist.
+    @MainActor var profiles: [String: DesktopProfile] = [:]
+    @MainActor private var scanPending = false
     static let sourcePrefix = "app:"
 
     /// Delivered on the main queue.
@@ -69,13 +63,17 @@ final class AgentAppMonitor: @unchecked Sendable {
         source.setEventHandler { [weak self] in
             guard let self else { return }
             // Collected on the main thread; the scan itself runs on the queue.
-            let ids = Set(clients.map(\.bundleID))
+            guard !self.scanPending else { return }
             let targets = NSWorkspace.shared.runningApplications.compactMap { app -> Target? in
-                guard let bundle = app.bundleIdentifier, ids.contains(bundle), !app.isTerminated else { return nil }
-                let name = self.clients.first { $0.bundleID == bundle }?.name ?? (app.localizedName ?? bundle)
-                return Target(pid: app.processIdentifier, bundleID: bundle, name: name)
+                guard let id = app.bundleIdentifier, let profile = self.profiles[id], profile.adapter != .doubaoEvents,
+                      !app.isTerminated, app.activationPolicy == .regular else { return nil }
+                return Target(pid: app.processIdentifier, profile: profile)
             }
-            self.queue.async { self.scan(targets) }
+            self.scanPending = true
+            self.queue.async {
+                self.scan(targets)
+                DispatchQueue.main.async { self.scanPending = false }
+            }
         }
         timer = source
         source.resume()
@@ -191,6 +189,16 @@ final class AgentAppMonitor: @unchecked Sendable {
         var result = ScanResult()
         let started = ProcessInfo.processInfo.systemUptime
         defer { result.ms = (ProcessInfo.processInfo.systemUptime - started) * 1000 }
+        if target.profile.needsEvidence {
+            // Native Gemini mixes native and web UI; IDEs may have several
+            // web areas. Never use just the first sidebar as proof of completion.
+            let scanned = walk(window, searchWebAreas: true, composer: target.profile.adapter)
+            result.method = "composer"
+            result.nodes = scanned.nodes
+            result.buttons = scanned.composerButtons
+            result.observation = scanned.signals.observation(complete: scanned.complete)
+            return result
+        }
         if DoubaoControls.supports(target.bundleID) {
             // A shell window can have multiple web areas (sidebar and conversation).
             // Never pin the first one and mistake a sidebar for a completed turn.
@@ -248,10 +256,10 @@ final class AgentAppMonitor: @unchecked Sendable {
         matchingButtons(in: area)?.flatMap(Self.buttonLabels)
     }
 
-    private func matchingButtons(in area: AXUIElement, requireComplete: Bool = false) -> [AXUIElement]? {
+    private func matchingButtons(in area: AXUIElement, requireComplete: Bool = false, visibleOnly: Bool = false) -> [AXUIElement]? {
         let limit = 600
         let query: [String: Any] = ["AXSearchKey": "AXButtonSearchKey", "AXResultsLimit": limit,
-                                    "AXDirection": "AXDirectionNext", "AXVisibleOnly": false,
+                                    "AXDirection": "AXDirectionNext", "AXVisibleOnly": visibleOnly,
                                     "AXImmediateDescendantsOnly": false]
         var raw: CFTypeRef?
         let status = AXUIElementCopyParameterizedAttributeValue(area, "AXUIElementsForSearchPredicate" as CFString,
@@ -266,11 +274,13 @@ final class AgentAppMonitor: @unchecked Sendable {
         var identifiers: [(DoubaoControls.Signal, Bool)] = []
         var nodes = 0
         var complete = true
+        var signals = DesktopComposerSignals()
+        var composerButtons = 0
         var webArea: AXUIElement?
     }
 
     /// Bounded breadth-first walk, newest content first (composers sit at the end).
-    private func walk(_ root: AXUIElement, searchWebAreas: Bool = false) -> Walk {
+    private func walk(_ root: AXUIElement, searchWebAreas: Bool = false, composer: DesktopProfile.Adapter? = nil) -> Walk {
         var walk = Walk()
         let deadline = ProcessInfo.processInfo.systemUptime + 0.08
         var queue: [AXUIElement] = [root]
@@ -287,8 +297,12 @@ final class AgentAppMonitor: @unchecked Sendable {
             walk.nodes += 1
             let role = Self.string(node, kAXRoleAttribute as String) ?? ""
             if role == "AXWebArea" {
-                if searchWebAreas, let buttons = matchingButtons(in: node, requireComplete: true), !buttons.isEmpty {
-                    for button in buttons { Self.collectDoubaoButton(button, into: &walk) }
+                if searchWebAreas, let buttons = matchingButtons(in: node, requireComplete: true, visibleOnly: composer != nil), !buttons.isEmpty {
+                    for button in buttons {
+                        if let composer { Self.collectComposerButton(button, adapter: composer, into: &walk) }
+                        else { Self.collectDoubaoButton(button, into: &walk) }
+                        if ProcessInfo.processInfo.systemUptime >= deadline { walk.complete = false; break }
+                    }
                     if ProcessInfo.processInfo.systemUptime >= deadline, index < queue.count {
                         // A busy web area must not turn a temporarily incomplete scan into “done”.
                         walk.complete = false
@@ -300,7 +314,8 @@ final class AgentAppMonitor: @unchecked Sendable {
                 walk.complete = false
             }
             if role == kAXButtonRole as String || role == kAXMenuButtonRole as String {
-                if searchWebAreas { Self.collectDoubaoButton(node, into: &walk) }
+                if let composer { Self.collectComposerButton(node, adapter: composer, into: &walk) }
+                else if searchWebAreas { Self.collectDoubaoButton(node, into: &walk) }
                 else { walk.labels += Self.buttonLabels(node) }
             }
             if skip.contains(role) { continue }
@@ -313,6 +328,21 @@ final class AgentAppMonitor: @unchecked Sendable {
             }
         }
         return walk
+    }
+
+    private static func collectComposerButton(_ node: AXUIElement, adapter: DesktopProfile.Adapter, into walk: inout Walk) {
+        let attributes = [kAXEnabledAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute, "AXIdentifier", "AXDOMIdentifier"]
+        var raw: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(node, attributes as CFArray, AXCopyMultipleAttributeOptions(rawValue: 0), &raw) == .success,
+              let values = raw as? [Any], values.count == attributes.count else { walk.complete = false; return }
+        let enabled = values[0] as? Bool ?? true
+        walk.composerButtons += 1
+        for case let label as String in values[1...3] where !label.isEmpty && label.count <= 48 {
+            walk.signals.add(label: label, enabled: enabled, adapter: adapter)
+        }
+        for case let id as String in values[4...5] where id.count <= 80 {
+            walk.signals.add(identifier: id, enabled: enabled)
+        }
     }
 
     private static func collectDoubaoButton(_ node: AXUIElement, into walk: inout Walk) {

@@ -66,10 +66,12 @@ final class LaunchCoordinator: ObservableObject {
         didLaunchSubscription = NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)
             .sink { [weak self] note in
                 guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                      let bundleID = app.bundleIdentifier, DoubaoControls.supports(bundleID) else { return }
+                      let bundleID = app.bundleIdentifier, let url = app.bundleURL,
+                      app.activationPolicy == .regular,
+                      DesktopDiscovery.profile(at: url, id: bundleID, name: app.localizedName ?? bundleID) != nil else { return }
                 Task { @MainActor [weak self] in
                     guard let self, self.flow.currentStep == .openAIClient, self.flow.status == .blocked,
-                          self.pendingDoubaoClient == nil else { return }
+                          self.pendingDoubaoClient == nil, !self.preferLocalAgent else { return }
                     self.startOrRetry()
                 }
             }
@@ -257,20 +259,17 @@ final class LaunchCoordinator: ObservableObject {
     func refreshClientOptions() {
         guard let store else { return }
         store.refreshWindows()
-        let running = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }
-        clientOptions = SupportedAITool.allCases.compactMap { tool in
-            let options = tool.hostBundleIDs.compactMap { id -> ClientOption? in
-                let app = running.first { $0.bundleIdentifier == id }
-                guard let url = app?.bundleURL ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: id),
-                      let actualID = Bundle(url: url)?.bundleIdentifier,
-                      tool.hostBundleIDs.contains(actualID) else { return nil }
-                return ClientOption(bundleID: actualID, name: tool.displayName, url: url,
-                                    running: running.contains { $0.bundleIdentifier == actualID })
-            }
-            return options.first { option in
-                option.running && store.windows.contains { $0.bundleID == option.bundleID }
-            } ?? options.first(where: { $0.running }) ?? options.first
+        let choices = DesktopDiscovery.choices(running: store.runningHosts)
+        // Preserve grouping for the original product aliases. Discovered apps
+        // remain distinct even if their display names are identical.
+        func group(_ host: DesktopDiscovery.Host) -> String {
+            SupportedAITool(hostBundleID: host.profile.bundleID).map { "known:" + $0.rawValue } ?? host.profile.bundleID
         }
+        clientOptions = Dictionary(grouping: choices, by: group).values.compactMap { hosts in
+            guard let host = hosts.first(where: { h in h.running && store.windows.contains { $0.bundleID == h.profile.bundleID } })
+                    ?? hosts.first(where: { $0.running }) ?? hosts.first else { return nil }
+            return ClientOption(bundleID: host.profile.bundleID, name: host.profile.name, url: host.url, running: host.running)
+        }.sorted { ($0.name, $0.bundleID) < ($1.name, $1.bundleID) }
     }
 
     func chooseClient(_ client: ClientOption) {
@@ -319,19 +318,17 @@ final class LaunchCoordinator: ObservableObject {
         let decision = LaunchClientDecision(runningBundleIDs: runningClients.map(\.bundleID), chosenBundleID: chosenID)
         let client: ClientOption
         switch decision {
-        case .chooseInstalled: return "请选择 ChatGPT、Claude 桌面版或豆包工作。"
+        case .chooseInstalled: return "选择已安装的 AI 应用，或打开兼容编辑器后再检查。"
         case .chooseRunning: return "选择你这次要连接的 AI 工具。"
         case .connect(let id):
-            guard let option = clientOptions.first(where: { $0.bundleID == id })
-                    ?? clientOptions.first(where: { $0.name == SupportedAITool(hostBundleID: id)?.displayName }) else {
+            guard let option = clientOptions.first(where: { $0.bundleID == id }) else {
                 return "找不到刚才选择的应用，请重新选择。"
             }
             client = option
         }
 
-        guard let tool = SupportedAITool(hostBundleID: client.bundleID) else { return "请选择支持的 AI 工具。" }
-        if tool.needsDoubaoSetup(userConfirmed: store.doubaoPluginConfirmed,
-                                 verifiedRound: store.doubaoHookVerification.verifiedRound) {
+        if SupportedAITool(hostBundleID: client.bundleID)?.needsDoubaoSetup(userConfirmed: store.doubaoPluginConfirmed,
+                                 verifiedRound: store.doubaoHookVerification.verifiedRound) == true {
             pendingDoubaoClient = client
             return "首次连接豆包工作，需要先手动添加状态接力插件。"
         }

@@ -148,7 +148,7 @@ struct RelayInfoButton: View {
             .sheet(isPresented: $presented) {
                 VStack(alignment: .leading, spacing: 15) {
                     Text("接入原理与使用说明").font(.title2.bold())
-                    Text("ChatGPT 和 Claude 桌面版：通过 macOS 辅助功能识别任务状态，无需安装插件或配置命令行。")
+                    Text("桌面应用和兼容编辑器通过 macOS 辅助功能识别任务状态。Gemini、Antigravity 和同类候选窗口列出后，发送一条消息验证；只有识别到任务控件才会联动。")
                     Text("豆包工作：插件在你发送消息时传出开始事件，在主 Agent 结束整轮任务时传出结束事件。Vibe Fishing 据此复播或暂停，不读取模型的内部思考。")
                     Text("其他 Agent：只有能通过受支持的接口传递这两个事件，才可手动配置本地接入。不能传递时，不支持自动联动。")
                     Text("隐私：接力桥接器仅在本机传递任务状态及关联标识，不保存或上传聊天正文；镜像音频仅用于判断是否播放，不录音。")

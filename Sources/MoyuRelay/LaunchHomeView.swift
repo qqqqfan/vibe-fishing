@@ -54,8 +54,8 @@ struct LaunchHomeView: View {
                                detail: "macOS 15 / iOS 18 及以上，同一 Apple 账户并开启双重认证；两台设备在附近，开启 Wi-Fi 和蓝牙，连接时将 iPhone 锁屏。")
                 Rectangle().fill(VFTheme.line).frame(height: 1).padding(.leading, 44)
                 requirementRow(symbol: "sparkles",
-                               title: "支持 ChatGPT、Claude 桌面版、豆包工作",
-                               detail: "只有豆包工作需要手动添加插件，连接时会引导你操作。")
+                               title: "自动发现 AI 桌面应用和兼容编辑器",
+                               detail: "Gemini、Antigravity 等无需逐个配插件。编辑器请先打开 AI 对话面板；豆包工作仍使用插件接入。")
             }.padding(.horizontal, 14).vfCardSurface(cornerRadius: 16).padding(.top, 22)
             Button { store.launch.startOrRetry() } label: {
                 HStack {
@@ -284,7 +284,7 @@ struct LaunchHomeView: View {
             } else {
                 VStack(spacing: 8) {
                     if store.launch.clientOptions.isEmpty {
-                        Text("未找到可连接的工具。请先打开 ChatGPT 桌面版、Claude 桌面版 或豆包工作。")
+                        Text("未发现 AI 应用。请打开桌面客户端或兼容编辑器的 AI 面板，再点继续。普通浏览器标签页不参与发现。")
                             .font(.system(size: 12)).foregroundStyle(VFTheme.muted)
                     }
                     ForEach(store.launch.clientOptions) { client in
@@ -405,9 +405,14 @@ struct LaunchHomeView: View {
             HStack {
                 let pendingDoubao = store.selectedDoubao && !store.doubaoHookVerification.verifiedRound
                 let pendingLocal = store.localAgentSource != nil && !store.localAgentVerified
-                VFStatusPill(text: pendingDoubao ? "待验证豆包事件" : pendingLocal ? "待验证本地事件" : "已连接", active: !pendingDoubao && !pendingLocal)
+                let pending = pendingDoubao || pendingLocal || store.pendingDesktopSignal
+                VFStatusPill(text: pendingDoubao ? "待验证豆包事件" : pendingLocal ? "待验证本地事件" : store.pendingDesktopSignal ? "待验证任务控件" : "已连接", active: !pending)
                 Spacer()
-                Text(pendingDoubao || pendingLocal ? "已开始监听" : "自动接力已开启").font(.system(size: 11)).foregroundStyle(VFTheme.muted)
+                Text(pending ? "已开始监听" : "自动接力已开启").font(.system(size: 11)).foregroundStyle(VFTheme.muted)
+            }
+            if store.pendingDesktopSignal {
+                Text("已找到窗口。请在对话面板发送一条消息，完成一轮后即可验证。若始终没有识别到，当前面板可能没有公开任务控件。")
+                    .font(.system(size: 12)).foregroundStyle(VFTheme.muted).fixedSize(horizontal: false, vertical: true)
             }
             if store.selectedDoubao {
                 DoubaoHookSetupView(store: store).padding(14).vfCardSurface(cornerRadius: 14)

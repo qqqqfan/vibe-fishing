@@ -21,7 +21,7 @@
 | Mac | macOS 15 及以上，支持 iPhone 镜像的机型 |
 | iPhone | iOS 18 及以上，与 Mac 登录同一 Apple 账户并开启双重认证 |
 | 地区 | iPhone 镜像在欧盟地区不可用 |
-| AI 工具 | ChatGPT（macOS 桌面版）、Claude 桌面版、豆包工作 |
+| AI 工具 | ChatGPT、Claude、Gemini 桌面版、Antigravity / Antigravity IDE、豆包工作，或下述兼容应用 |
 
 手机上任何支持竖屏信息流的视频 App 都可以用，建议在 App 内开启「自动连播」。
 
@@ -34,6 +34,8 @@
 在第二步选择要连接的 AI 工具。只打开一个受支持的桌面工具时，Vibe Fishing 会自动选中它。连接后可点小窗里的工具名切换窗口。
 
 - **ChatGPT 和 Claude 桌面版**：无需安装插件或配置命令行。授予 macOS 辅助功能权限后，Vibe Fishing 会从桌面客户端识别任务状态。
+- **Gemini 桌面版、Antigravity / Antigravity IDE**：应用已安装即可列入候选，无需单独配 Hook。**其他桌面聊天应用**：运行中的应用若在自己的名称中明确标注 AI Chat、AI Assistant 等类型，也会被列入候选。**其他 VS Code 系编辑器**：打开后按应用包中的工作台结构识别，不依赖产品名称或固定 Bundle ID。**独立网页应用**：识别 Chrome / Edge 安装的、带独立应用标识和站点元数据的 Gemini、ChatGPT、Claude；不监听普通浏览器标签页。
+- **找到应用 ≠ 已验证状态**：打开对话面板，发一条消息。识别到停止生成控件才判定开工；在新接入的应用中，确认任务结束还需要读到恢复的发送控件。普通编辑器里的停止调试、下一步等按钮不算 AI 信号。若发完仍显示「待验证任务控件」，可尝试下方本地事件接入。没有可读控件或事件出口的客户端不能自动联动。
 - **豆包工作**：首次接入须手动添加插件。在第二步点击「保存插件 ZIP」，到豆包工作左侧「插件·技能·伙伴」，点右上角「+ 添加」→「上传插件」，选择 ZIP（不要解压）。回到 Vibe Fishing 点「我已添加，继续」。未安装插件时，豆包工作任务状态无法与 iPhone 镜像中的短视频播放联动。
 
 在 App 内点击 ⓘ 查看接入原理、隐私与免责声明。
@@ -74,6 +76,9 @@ RELAY_SIGNING_IDENTITY="Developer ID Application: Your Name (TEAMID)" bash scrip
 python3 scripts/test-core.py
 python3 scripts/test-window-layout.py
 python3 scripts/test-launch-flow.py
+# 可选：完成上面的源码构建后，直接测试启动器使用的发现逻辑（无需辅助功能权限）
+xcrun swiftc -swift-version 5 -parse-as-library -I .build/manual -L .build/manual -lRelayCore Sources/MoyuRelay/DesktopDiscovery.swift Tests/DesktopDiscoveryCheck.swift -o .build/manual/check-discovery
+.build/manual/check-discovery
 ```
 
 ## 项目结构

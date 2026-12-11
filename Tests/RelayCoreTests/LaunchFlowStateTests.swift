@@ -27,6 +27,51 @@ final class LaunchFlowStateTests: XCTestCase {
         XCTAssertTrue(binding.verifiedRound)
     }
 
+    func testDesktopDiscoveryUsesMetadataNotBrandNames() throws {
+        let gemini = try XCTUnwrap(DesktopProfile.resolve(id: "com.google.GeminiMacOS", name: "Gemini"))
+        XCTAssertEqual(gemini.adapter, .chatAX)
+        for id in ["com.google.antigravity", "com.google.antigravity-ide"] {
+            XCTAssertEqual(DesktopProfile.resolve(id: id, name: "IDE")?.adapter, .workbenchAX)
+        }
+        let new = try XCTUnwrap(DesktopProfile.resolve(id: "test.unlisted", name: "Future Editor", codeWorkbench: true))
+        XCTAssertEqual(new.adapter, .workbenchAX)
+        XCTAssertTrue(new.accepts(source: "app:test.unlisted", session: "w1", selectedWindow: "w1"))
+        XCTAssertFalse(new.accepts(source: "app:test.unlisted", session: "w2", selectedWindow: "w1"))
+        XCTAssertFalse(new.accepts(source: "app:other", session: "w1", selectedWindow: "w1"))
+        XCTAssertEqual(DesktopProfile.resolve(id: "test.newchat", name: "Orchid AI Chat")?.adapter, .chatAX)
+        XCTAssertNil(DesktopProfile.resolve(id: "test.mail", name: "Daily Mail"))
+        XCTAssertNil(DesktopProfile.resolve(id: "com.example.browser", name: "Gemini"))
+        XCTAssertNil(DesktopProfile.resolve(id: "com.apple.Terminal", name: "Antigravity"))
+        XCTAssertEqual(DesktopProfile.resolve(id: "app.pwa", name: "Personal", shortcutURL: "https://gemini.google.com/app")?.adapter, .chatAX)
+        for bad in ["http://gemini.google.com", "https://gemini.google.com.example.com", "https://gemini.google.com@other.test"] {
+            XCTAssertNil(DesktopProfile.resolve(id: "app.pwa", name: "Gemini", shortcutURL: bad))
+        }
+        XCTAssertEqual(DesktopProfile.resolve(id: DoubaoControls.workBundleID, name: "Work", codeWorkbench: true)?.adapter, .doubaoEvents)
+    }
+
+    func testNewDesktopTurnNeedsPositiveControls() {
+        for (stop, submit, adapter) in [("Stop response", "Submit", DesktopProfile.Adapter.chatAX), ("停止回答", "提交", .chatAX), ("Stop generating", "Send message", .workbenchAX)] {
+            var detector = GenerationDetector(), busy = DesktopComposerSignals(), waiting = DesktopComposerSignals(), ready = DesktopComposerSignals()
+            busy.add(label: stop, enabled: true, adapter: adapter)
+            waiting.add(label: "Allow once", enabled: true, adapter: adapter)
+            ready.add(label: submit, enabled: false, adapter: adapter)
+            XCTAssertNil(detector.observe(ready.observation(complete: true), at: 0))
+            XCTAssertEqual(detector.observe(busy.observation(complete: false), at: 1), .running)
+            XCTAssertNil(detector.observe(waiting.observation(complete: false), at: 2))
+            XCTAssertEqual(detector.observe(waiting.observation(complete: false), at: 2.6), .needsInput)
+            XCTAssertEqual(detector.observe(busy.observation(complete: true), at: 3), .running)
+            XCTAssertNil(detector.observe(DesktopComposerSignals().observation(complete: true), at: 7))
+            XCTAssertNil(detector.observe(ready.observation(complete: false), at: 8))
+            XCTAssertEqual(detector.observe(ready.observation(complete: true), at: 9), .completed)
+        }
+        var editor = DesktopComposerSignals()
+        for label in ["Stop", "Cancel", "Next", "Stop debugging", "Send", "停止", "取消"] { editor.add(label: label, enabled: true, adapter: .workbenchAX) }
+        editor.add(label: "Stop generating", enabled: false, adapter: .workbenchAX)
+        XCTAssertFalse(editor.observation(complete: true).readable)
+        editor.add(identifier: "workbench.action.chat.cancel", enabled: true)
+        XCTAssertTrue(editor.observation(complete: false).stopVisible)
+    }
+
     func testPublicToolAliasesAndSignalIsolation() {
         XCTAssertEqual(SupportedAITool.allCases.map(\.displayName), ["ChatGPT", "Claude 桌面版", "豆包工作"])
         for id in ["com.openai.ChatGPT", "com.openai.chat", "com.openai.codex"] {

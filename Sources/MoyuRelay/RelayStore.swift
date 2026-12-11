@@ -158,6 +158,7 @@ final class RelayStore: ObservableObject {
         }
         agentMonitor.onWindowGone = { [weak self] source, session in
             MainActor.assumeIsolated {
+                self?.verifiedDesktopWindows.remove(session)
                 self?.hub.remove(source: source, sessionID: session)
                 self?.syncMirrorExpectation()
             }
@@ -205,16 +206,20 @@ final class RelayStore: ObservableObject {
         SupportedAITool(hostBundleID: window.bundleID)?.displayName ?? window.appName
     }
 
-    /// Window hosts for the three supported desktop integrations.
-    var appWindowBundleIDs: [String] {
-        SupportedAITool.allCases.flatMap(\.hostBundleIDs)
+    private(set) var runningHosts: [DesktopDiscovery.Host] = []
+    var selectedProfile: DesktopProfile? { selectedWindow.flatMap { agentMonitor.profiles[$0.bundleID] } }
+    @Published private(set) var verifiedDesktopWindows: Set<String> = []
+    var pendingDesktopSignal: Bool {
+        selectedProfile?.needsEvidence == true && !verifiedDesktopWindows.contains(selectedWindowID)
     }
 
     func refreshWindows() {
         trusted = AccessibilityProbe.isTrusted
         guard trusted else { windows = []; return }
         let currentID = selectedWindowID
-        windows = probe.windows(bundleIDs: appWindowBundleIDs)
+        runningHosts = DesktopDiscovery.running()
+        agentMonitor.profiles = Dictionary(runningHosts.map { ($0.profile.bundleID, $0.profile) }, uniquingKeysWith: { a, _ in a })
+        windows = probe.windows(bundleIDs: Array(agentMonitor.profiles.keys))
         if windows.contains(where: { $0.id == currentID }) { selectedWindowID = currentID }
         else { selectedWindowID = windows.count == 1 ? windows[0].id : "" }
     }
@@ -256,6 +261,7 @@ final class RelayStore: ObservableObject {
     }
 
     func stopListening() {
+        verifiedDesktopWindows = []
         doubaoHookVerification = .init()
         localAgentBinding = localAgentSource.map { LocalAgentSource.Binding(source: $0) }
         localAgentVerified = false
@@ -344,7 +350,10 @@ final class RelayStore: ObservableObject {
         state = focusedAgentState
         boundSession = name
         manuallyPaused = hub.manuallyPaused
-        if mode != .demo && countsForPlayback(event.source, sessionID: event.sessionID) { launch.recordAgentEvent() }
+        if mode != .demo && countsForPlayback(event.source, sessionID: event.sessionID) {
+            launch.recordAgentEvent()
+            if selectedProfile?.needsEvidence == true && event.state == .completed { verifiedDesktopWindows.insert(event.sessionID) }
+        }
         if event.state == .running { attention.dismiss() }
         if [.completed, .needsInput, .failed].contains(event.state) {
             attentionTarget = window(for: event.source, sessionID: event.sessionID)
@@ -378,8 +387,8 @@ final class RelayStore: ObservableObject {
         if localAgentSource != nil { return localAgentBinding?.matches(source: source, sessionID: sessionID) == true }
         // Each public integration has a single signal source. No event from
         // another tool can change playback while this window is selected.
-        if let bundle = selectedWindow?.bundleID, let tool = SupportedAITool(hostBundleID: bundle) {
-            return tool.acceptsPlayback(source: source, selectedBundleID: bundle)
+        if let profile = selectedProfile {
+            return profile.accepts(source: source, session: sessionID, selectedWindow: selectedWindowID)
         }
         return source == "demo"
     }
@@ -449,7 +458,8 @@ final class RelayStore: ObservableObject {
     static func sourceName(_ source: String) -> String {
         if source.hasPrefix(AgentAppMonitor.sourcePrefix) {
             let bundle = String(source.dropFirst(AgentAppMonitor.sourcePrefix.count))
-            let name = AgentAppMonitor.standardClients.first { $0.bundleID == bundle }?.name
+            let name = NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier == bundle }?.localizedName
+                ?? SupportedAITool(hostBundleID: bundle)?.displayName
                 ?? (NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle)
                     .flatMap { Bundle(url: $0)?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String })
                 ?? "AI 应用"
