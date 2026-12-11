@@ -32,6 +32,7 @@ final class AgentAppMonitor: @unchecked Sendable {
     // Queue-confined state.
     private var scanning = false
     private var detectors: [String: GenerationDetector] = [:]
+    private var geminiGates: [String: GeminiReadyGate] = [:]
     private var lastSeen: [String: TimeInterval] = [:]
     private var windowBundles: [String: String] = [:]
     private var webAreas: [String: AXUIElement] = [:]
@@ -85,6 +86,7 @@ final class AgentAppMonitor: @unchecked Sendable {
         timer = nil
         queue.async {
             self.detectors.removeAll()
+            self.geminiGates.removeAll()
             self.lastSeen.removeAll()
             self.webAreas.removeAll()
             self.calibrationLabels.removeAll()
@@ -162,6 +164,7 @@ final class AgentAppMonitor: @unchecked Sendable {
             let bundle = windowBundles.removeValue(forKey: key)
             lastSeen[key] = nil
             detectors[key] = nil
+            geminiGates[key] = nil
             webAreas[key] = nil
             calibrationLabels[key] = nil
             if let bundle {
@@ -197,6 +200,12 @@ final class AgentAppMonitor: @unchecked Sendable {
             result.nodes = scanned.nodes
             result.buttons = scanned.composerButtons
             result.observation = scanned.signals.observation(complete: scanned.complete)
+            if target.bundleID.caseInsensitiveCompare("com.google.GeminiMacOS") == .orderedSame {
+                let scoped = GeminiComposerProbe.sample(window)
+                result.method = scoped == nil ? "gemini-fallback" : "gemini-prompt"
+                result.observation = geminiGates[key, default: GeminiReadyGate()].sample(scoped: scoped, window: result.observation, time: started)
+                result.ms = (ProcessInfo.processInfo.systemUptime - started) * 1000
+            }
             return result
         }
         if DoubaoControls.supports(target.bundleID) {

@@ -72,6 +72,36 @@ final class LaunchFlowStateTests: XCTestCase {
         XCTAssertTrue(editor.observation(complete: false).stopVisible)
     }
 
+    func testGeminiCompletionNeedsStablePositiveComposerAfterStart() {
+        XCTAssertTrue(GeminiReadyGate.isPromptHelp("输入给 Gemini 的提示。输入 @ 可分享屏幕"))
+        XCTAssertTrue(GeminiReadyGate.isPromptHelp("Enter your prompt for Gemini"))
+        XCTAssertFalse(GeminiReadyGate.isPromptHelp("Search"))
+        XCTAssertTrue(GeminiReadyGate.isMic("使用麦克风"))
+        XCTAssertTrue(GeminiReadyGate.isMic("Use microphone"))
+        XCTAssertTrue(GeminiReadyGate.isMic("使用麦克风 (⌘D)"))
+        XCTAssertTrue(GeminiReadyGate.isMic("Use microphone (⌘D)"))
+        XCTAssertFalse(GeminiReadyGate.isMic("使用麦克风录音"))
+        XCTAssertFalse(GeminiReadyGate.isMic("Microphone settings"))
+        typealias O = GenerationDetector.Observation
+        let ready = O(readable: true, stopVisible: false, approvalVisible: false)
+        let busy = O(readable: true, stopVisible: true, approvalVisible: false)
+        let unknown = O(readable: false, stopVisible: false, approvalVisible: false)
+        let wait = O(readable: true, stopVisible: false, approvalVisible: true)
+        var gate = GeminiReadyGate(), detector = GenerationDetector()
+        func read(_ t: Double, _ input: O?, _ window: O = O(readable: false, stopVisible: false, approvalVisible: false)) -> AgentState? {
+            detector.observe(gate.sample(scoped: input, window: window, time: t), at: t)
+        }
+        for i in 0...6 { XCTAssertNil(read(Double(i)/2, ready)) }
+        XCTAssertEqual(read(4, busy), .running)
+        XCTAssertNil(read(6, ready)); XCTAssertNil(read(7, ready)); XCTAssertNil(read(8, nil)); XCTAssertNil(read(20, ready))
+        XCTAssertNil(read(21, ready, busy))
+        XCTAssertNil(read(22, ready, wait)); XCTAssertEqual(read(22.6, ready, wait), .needsInput)
+        XCTAssertEqual(read(23, busy), .running)
+        XCTAssertNil(read(24, ready)); XCTAssertNil(read(28, ready)); XCTAssertNil(read(29, ready)); XCTAssertNil(read(30, ready))
+        XCTAssertEqual(read(30.5, ready), .completed); XCTAssertNil(read(31, ready))
+        XCTAssertFalse(gate.sample(scoped: unknown, window: ready, time: 40).readable)
+    }
+
     func testPublicToolAliasesAndSignalIsolation() {
         XCTAssertEqual(SupportedAITool.allCases.map(\.displayName), ["ChatGPT", "Claude 桌面版", "豆包工作"])
         for id in ["com.openai.ChatGPT", "com.openai.chat", "com.openai.codex"] {
